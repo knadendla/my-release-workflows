@@ -53,7 +53,7 @@ project, with the labels above. Mark what a story depends on as "blocked by".
 
 ## CVE scan
 
-The `CVE scan to Linear` workflow runs daily, or from the Actions tab (with a dry-run option). It
+The `CVE scan to Linear` workflow here runs from the Actions tab (with a dry-run option), for all apps at once; every morning each app repo does the same for itself (below). It
 scans every image in `scripts/cve-images.txt` with Trivy, then:
 
 - an image with fixable CVEs gets one issue, `CVE-<APP>-<COMPONENT>`, in its repo's project:
@@ -72,7 +72,7 @@ Each app repo reports its own findings to its own Linear project through
 | In the app repo | When | Reports |
 |---|---|---|
 | `torque-ephemeral`, job `cve-to-linear` | a push to `demo-baseline-v1` builds new baseline images | that run's container scan, and the repo's GitHub alerts |
-| `security-to-linear` | daily, and from the Actions tab | the repo's GitHub alerts (Dependabot, code scanning, secret scanning) |
+| `security-to-linear` | every morning, and from the Actions tab | a fresh Trivy scan of the repo's `:baseline` images, and its GitHub alerts (Dependabot, code scanning, secret scanning) |
 
 Pull request builds never touch Linear. Each app repo needs secret `LINEAR_API_KEY`, and for
 Dependabot and secret scanning alerts `SECURITY_ALERTS_TOKEN`: a fine-grained token on that repo
