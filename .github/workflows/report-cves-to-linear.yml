@@ -1,23 +1,20 @@
-name: Report CVEs to Linear
+name: Report security findings to Linear
 
-# Called by each app repo's torque-ephemeral workflow after it scans the baseline images it just
-# built (push to demo-baseline-v1). Takes that run's Trivy results (artifact cve-results, one
-# <component>.json per image) and creates or updates the CVE-<APP>-<COMPONENT> issue in the app's
-# Linear project; a component rescanned with no fixable CVEs left gets its issue closed. Only the
-# components in the artifact are touched.
+# Called by each app repo to keep its security issues in its own Linear project:
 #
-# In the app repo:
-#   cve-to-linear:
-#     needs: [plan, scan-images]
-#     if: ${{ always() && needs.plan.outputs.update_baseline == 'true'
-#         && contains(fromJSON('["success","failure"]'), needs.scan-images.result) }}
-#     uses: knadendla/demo-todo-items/.github/workflows/report-cves-to-linear.yml@<sha>
-#     with:
-#       repo: retail-store-sample-app
-#     secrets:
-#       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+#   - Container scan: the Trivy results of the images a run built (artifact, one <component>.json
+#     per image) -> CVE-<APP>-<COMPONENT>, one issue per image. Only the components in the artifact
+#     are touched; an image with no fixable CVEs left gets its issue closed.
+#   - GitHub alerts of the calling repo: Dependabot -> DEP-*, code scanning -> CODE-*, secret
+#     scanning -> SECRET-* (link only, never the secret). Issues close when GitHub shows none open.
 #
-# Without the LINEAR_API_KEY secret it only writes the reports and warns.
+# Called from torque-ephemeral when a push to demo-baseline-v1 builds new baseline images (both),
+# and from security-to-linear daily (GitHub alerts only, artifact: ''). The caller must grant
+#   permissions: { contents: read, security-events: read }
+# and pass secrets LINEAR_API_KEY (without it nothing is sent to Linear) and, optionally,
+# SECURITY_ALERTS_TOKEN: a fine-grained token on the repo with read access to Dependabot alerts and
+# Secret scanning alerts. Without it only code scanning alerts are read (the job token can read
+# those); the other two are skipped and their issues left as they are.
 
 on:
   workflow_call:
@@ -27,9 +24,13 @@ on:
         type: string
         required: true
       artifact:
-        description: Artifact with the Trivy JSON scans, one <component>.json per image
+        description: Artifact with the Trivy JSON scans, one <component>.json per image; '' for none
         type: string
         default: cve-results
+      github_alerts:
+        description: Also report the repo's Dependabot, code scanning and secret scanning alerts
+        type: boolean
+        default: true
       linear_team:
         description: Linear team key
         type: string
@@ -41,16 +42,19 @@ on:
     secrets:
       LINEAR_API_KEY:
         required: false
+      SECURITY_ALERTS_TOKEN:
+        required: false
 
 permissions:
   contents: read
+  security-events: read  # code scanning alerts
 
 jobs:
   report:
-    name: CVE issues in Linear
+    name: Security issues in Linear
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the CVE scripts
+      - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: knadendla/demo-todo-items
@@ -58,11 +62,13 @@ jobs:
           path: tools
           persist-credentials: false
       - name: Download the scan results
+        if: ${{ inputs.artifact != '' }}
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
           name: ${{ inputs.artifact }}
           path: cve-results
       - name: Write the CVE reports
+        if: ${{ inputs.artifact != '' }}
         env:
           REPO: ${{ inputs.repo }}
         run: |
@@ -78,15 +84,20 @@ jobs:
           done
           python3 tools/scripts/cve-report.py --raw raw --reports reports
           echo "### CVE reports: $(find "raw/$REPO" -name '*.json' | wc -l | tr -d ' ') images from $REPO" >> "$GITHUB_STEP_SUMMARY"
-      - name: Create or update the Linear issues
+      - name: Create, update or close the Linear issues
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           LINEAR_TEAM: ${{ inputs.linear_team }}
-          GH_TOKEN: ${{ github.token }}  # read the app repo's file tree for the issues' code pointers
+          # read the repo's alerts and file tree; the job token reads code scanning alerts only
+          GH_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN || github.token }}
+          REPO: ${{ inputs.repo }}
+          ALERTS: ${{ inputs.github_alerts }}
         run: |
           if [ -z "$LINEAR_API_KEY" ]; then
             echo "::warning::LINEAR_API_KEY secret not set in this repository; Linear not updated"
             exit 0
           fi
-          python3 tools/scripts/linear-sync.py --reports reports --apply | tee sync.log
-          { echo '```'; cat sync.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          args=(--reports reports --apply)
+          [ "$ALERTS" = "true" ] && args+=(--github-alerts "$REPO")
+          python3 tools/scripts/linear-sync.py "${args[@]}" | tee sync.log
+          { echo '```'; grep -v '^link' sync.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

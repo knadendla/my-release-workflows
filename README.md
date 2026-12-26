@@ -64,21 +64,21 @@ scans every image in `scripts/cve-images.txt` with Trivy, then:
   fix needs a major Spring Boot or Node.js upgrade
 - an image that fails to scan leaves its issue as it is
 
-### GitHub alerts
-
-The same daily workflow then reads the open Dependabot, code scanning and secret scanning alerts of
-the three app repos and syncs them the same way. It needs a `SECURITY_ALERTS_TOKEN` secret: a
-fine-grained token for the three app repos with read access to **Dependabot alerts**, **Code
-scanning alerts** and **Secret scanning alerts**. Without it this step only warns. Locally:
-`scripts/linear-sync.py --github-alerts` (uses your `gh` login).
-
 ### From the app repos
 
-Each app repo's `torque-ephemeral` workflow scans the images it builds. When it pushes new
-baseline images (a push to `demo-baseline-v1`), it calls `report-cves-to-linear.yml` here with
-that run's scan results, which updates the CVE issues for those components right away, in the
-same way as the daily scan. Pull request builds never touch Linear. Each app repo needs the
-`LINEAR_API_KEY` secret; without it the job only warns.
+Each app repo reports its own findings to its own Linear project through
+`report-cves-to-linear.yml` here, so the logic lives in one place:
+
+| In the app repo | When | Reports |
+|---|---|---|
+| `torque-ephemeral`, job `cve-to-linear` | a push to `demo-baseline-v1` builds new baseline images | that run's container scan, and the repo's GitHub alerts |
+| `security-to-linear` | daily, and from the Actions tab | the repo's GitHub alerts (Dependabot, code scanning, secret scanning) |
+
+Pull request builds never touch Linear. Each app repo needs secret `LINEAR_API_KEY`, and for
+Dependabot and secret scanning alerts `SECURITY_ALERTS_TOKEN`: a fine-grained token on that repo
+with read access to **Dependabot alerts** and **Secret scanning alerts** (code scanning alerts are
+read with the job's own token). Without a secret the job warns and leaves those issues as they are.
+Locally: `scripts/linear-sync.py --reports /nonexistent --github-alerts` (uses your `gh` login).
 
 ### Settings
 
