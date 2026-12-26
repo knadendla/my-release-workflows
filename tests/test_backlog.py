@@ -1,4 +1,4 @@
-"""Offline tests: CVE stories, and the Linear sync plan and links.
+"""Offline tests: CVE stories, GitHub alert stories, and the Linear sync plan and links.
 
   python3 -m unittest discover -s tests
 """
@@ -11,7 +11,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from backlog import cve  # noqa: E402
+from backlog import cve, github_alerts  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("linear_sync", ROOT / "scripts" / "linear-sync.py")
 sync = importlib.util.module_from_spec(spec)
@@ -49,6 +49,40 @@ class CveStoryTest(unittest.TestCase):
         self.assertIsNone(cve.story(report(vulnerabilities=[v for v in REPORT["vulnerabilities"] if not v["fixed"]])))
 
 
+def dependabot(n, manifest, name, sev, fix, cve_id):
+    return {"number": n, "dependency": {"manifest_path": manifest, "package": {"name": name, "ecosystem": "npm"}},
+            "security_vulnerability": {"first_patched_version": {"identifier": fix} if fix else None},
+            "security_advisory": {"severity": sev, "cve_id": cve_id, "ghsa_id": "GHSA-x"}}
+
+
+class GitHubAlertsTest(unittest.TestCase):
+    def test_dependabot_one_issue_per_manifest_with_highest_fix(self):
+        alerts = [dependabot(1, "src/checkout/yarn.lock", "tar", "high", "7.5.4", "CVE-1"),
+                  dependabot(2, "src/checkout/yarn.lock", "tar", "medium", "8.0.2", "CVE-2"),
+                  dependabot(3, "src/checkout/yarn.lock", "aws-sdk", "low", None, "CVE-3"),
+                  dependabot(4, "yarn.lock", "axios", "critical", "1.22.0", "CVE-4")]
+        stories = {s["id"]: s for s in github_alerts.stories("retail-store-sample-app", "dependabot", alerts)}
+        self.assertEqual(set(stories), {"DEP-RETAIL-CHECKOUT", "DEP-RETAIL-ROOT"})
+        s = stories["DEP-RETAIL-CHECKOUT"]
+        self.assertEqual((s["severity"], s["component"]), ("HIGH", "checkout"))
+        self.assertIn("| HIGH | `tar` | 8.0.2 | 2 |", s["markdown"])
+        self.assertIn("except aws-sdk", s["markdown"])
+        self.assertNotIn("service-root", sync.labels(stories["DEP-RETAIL-ROOT"]))
+        self.assertIn("dependabot", sync.labels(s))
+
+    def test_code_scanning_per_component_and_secret_never_copied(self):
+        code = [{"number": 2, "tool": {"name": "CodeQL"}, "rule": {"id": "go/x", "description": "Bad",
+                 "security_severity_level": "high"}, "most_recent_instance": {"location": {
+                 "path": "src/frontend/handlers.go", "start_line": 231}}}]
+        (s,) = github_alerts.stories("microservices-demo", "code-scanning", code)
+        self.assertEqual((s["id"], s["severity"]), ("CODE-BOUTIQUE-FRONTEND", "HIGH"))
+        self.assertIn("handlers.go#L231", s["markdown"])
+        (secret,) = github_alerts.stories("microservices-demo", "secret-scanning", [
+            {"number": 7, "secret_type": "aws", "secret_type_display_name": "AWS key", "secret": "AKIASECRETVALUE"}])
+        self.assertEqual(secret["id"], "SECRET-BOUTIQUE-7")
+        self.assertNotIn("AKIASECRETVALUE", secret["markdown"] + secret["title"])
+
+
 class SyncTest(unittest.TestCase):
     def setUp(self):
         self.s = cve.story(report())
@@ -67,6 +101,9 @@ class SyncTest(unittest.TestCase):
     def test_linear_reformatting_is_not_a_change(self):
         d = sync.description(self.s)
         reformatted = d.replace("\n- ", "\n* ").replace("| --- |", "| -- |").replace("](https://", "](<https://")
+        reformatted = reformatted.replace("`org.springframework:spring-webmvc`", "org.springframework:spring-webmvc")
+        self.assertEqual(sync.content_hash("t", [], "| `github.com/a/b` |"),
+                         sync.content_hash("t", [], "| [github.com/a/b](<http://github.com/a/b>) |"))
         self.assertEqual(sync.content_hash("t", ["a"], d), sync.content_hash("t", ["a"], reformatted))
         self.assertNotEqual(sync.content_hash("t", ["a"], d), sync.content_hash("t", ["a"], d.replace("7.0.9", "7.1.0")))
 

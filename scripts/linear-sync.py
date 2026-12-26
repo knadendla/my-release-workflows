@@ -5,6 +5,7 @@
   scripts/linear-sync.py                    # dry run: what would change in Linear
   scripts/linear-sync.py --apply            # do it
   scripts/linear-sync.py --check            # only test the Linear connection
+  scripts/linear-sync.py --github-alerts    # also (or only, without reports) GitHub's own security alerts
 
 Settings: LINEAR_API_KEY (or LINEAR_TOKEN) and LINEAR_TEAM, from the environment or the
 git-ignored .env.
@@ -19,6 +20,11 @@ acceptance criteria, instructions), so Devin can work it straight from Linear. T
   - relates it to the other issues on the same service (service-<component> label, same repo),
     and marks it blocked by the MOD issue when a fix needs a major Spring Boot or Node.js upgrade
 
+With --github-alerts it does the same for what GitHub finds in the app repos (backlog/github_alerts.py):
+Dependabot alerts (one DEP-* issue per manifest), code scanning alerts (one CODE-* issue per
+component) and secret scanning alerts (one SECRET-* issue each, never the secret). An issue is closed
+when GitHub shows none of its alerts open; a source the token cannot read is left as it is.
+
 Other issues (QA, FEAT, MOD, SRE, SEC) are written and tracked directly in Linear; this never
 touches them. CVE issues are found by the cve-scan label and their id, so reruns never duplicate.
 """
@@ -31,7 +37,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from backlog import cve  # noqa: E402
+from backlog import cve, github_alerts  # noqa: E402
 from backlog.linear import PROJECTS, Linear, LinearError, load_settings  # noqa: E402
 
 MANAGED = "cve-scan"
@@ -55,7 +61,10 @@ def title(s: dict) -> str:
 
 
 def labels(s: dict) -> list[str]:
-    return sorted({MANAGED, "cve-remediation", s["repo"], f"service-{s['component']}", f"severity-{s['severity'].lower()}"})
+    out = {MANAGED, "cve-remediation", s["repo"], s.get("source", "container-scan"), f"severity-{s['severity'].lower()}"}
+    if s["component"] != "root":
+        out.add(f"service-{s['component']}")
+    return sorted(out)
 
 
 def description(s: dict) -> str:
@@ -64,8 +73,9 @@ def description(s: dict) -> str:
 
 def content_hash(t: str, lbls: list[str], desc: str) -> str:
     """Letters and digits only: Linear reformats the Markdown it stores (bullets, link brackets,
-    table rules), which must not count as a change; CVE ids, versions and counts do."""
-    text = re.sub(r"[^A-Za-z0-9]", "", desc)
+    table rules, and it turns names like github.com/x/y into links), which must not count as a change;
+    CVE ids, versions and counts do. Link targets are left out, only the visible text counts."""
+    text = re.sub(r"[^A-Za-z0-9]", "", re.sub(r"\]\(<?[^)\s>]*>?\)", "]", desc))
     return hashlib.sha256(json.dumps([t, sorted(lbls), text]).encode()).hexdigest()[:16]
 
 
@@ -160,6 +170,9 @@ def main() -> None:
     ap.add_argument("--check", action="store_true", help="only test the connection and show the team")
     ap.add_argument("--reports", type=pathlib.Path, default=ROOT / ".cve-work",
                     help="folder cve-scan.sh wrote (default .cve-work)")
+    ap.add_argument("--github-alerts", nargs="*", metavar="REPO", choices=list(cve.APPS),
+                    help="also sync GitHub's Dependabot, code scanning and secret scanning alerts "
+                         "(all app repos, or the ones named)")
     args = ap.parse_args()
     dry = "" if args.apply else "[dry run] "
 
@@ -175,15 +188,29 @@ def main() -> None:
         return
 
     reports = load_reports(args.reports)
-    if not reports:
+    if not reports and args.github_alerts is None:
         sys.exit(f"no reports under {args.reports}: run scripts/cve-scan.sh first")
     stories = [s for s in map(cve.story, reports) if s]
     scanned = {cve.story_id(r["repo"], r["component"]) for r in reports}
-    print(f"{len(reports)} images scanned, {len(stories)} with fixable CVEs")
+    if reports:
+        print(f"{len(reports)} images scanned, {len(stories)} with fixable CVEs")
+    read_prefixes = []  # (source, repo) whose open alerts were all read: their other issues can close
+    for repo in (args.github_alerts or list(cve.APPS)) if args.github_alerts is not None else []:
+        for source in github_alerts.SOURCES:
+            try:
+                alerts = github_alerts.fetch(repo, source)
+            except github_alerts.AlertsUnavailable as e:
+                print(f"skipped  {e}")
+                continue
+            found = github_alerts.stories(repo, source, alerts)
+            stories += found
+            read_prefixes.append(github_alerts.prefix(source, repo))
+            print(f"{repo} {source}: {len(alerts)} open alerts -> {len(found)} issues")
 
     t = team["id"]
     everything = [issue_view(n) for n in linear.all(ISSUES, ["team", "issues"], {"t": t})]
     issues = {story_id_of(i["title"]): i for i in everything if MANAGED in i["labels"]}
+    scanned |= {sid for sid in issues if sid.startswith(tuple(read_prefixes))} | {s["id"] for s in stories}
     projects = {p["name"]: p["id"] for p in linear.all(
         'query($t:String!, $after:String){ team(id:$t){ projects(first:50, after:$after){ nodes { id name } '
         'pageInfo { hasNextPage endCursor } } } }', ["team", "projects"], {"t": t})}

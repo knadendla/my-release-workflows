@@ -4,8 +4,15 @@ The backlog for the Devin engineering evaluation lives in **Linear**
 ([workspace](https://linear.app/kishore-nadendla), team **KIS**). Issues are written there and Devin
 works them from there.
 
-This repo does one thing: a daily **CVE scan** of each app's baseline images that keeps the CVE
-issues in Linear up to date. The tests that verify the work live in
+This repo keeps the security issues in Linear up to date: everything found in the app repos becomes
+an issue in the repo's Linear project, is updated as findings change, and is closed when they are gone.
+
+| Found by | Linear issue |
+|---|---|
+| Trivy scan of the container images | `CVE-<APP>-<COMPONENT>`, one per image |
+| GitHub Dependabot (vulnerable dependencies) | `DEP-<APP>-<COMPONENT>`, one per manifest (`yarn.lock`, `go.mod`, ...) |
+| GitHub code scanning (CodeQL) | `CODE-<APP>-<COMPONENT>`, one per component |
+| GitHub secret scanning | `SECRET-<APP>-<NUMBER>`, one per alert, with a link only, never the secret | The tests that verify the work live in
 [demo-verification-suite](https://github.com/knadendla/demo-verification-suite).
 
 ```
@@ -13,8 +20,8 @@ demo-todo-items/
 ├── scripts/
 │   ├── cve-scan.sh                Trivy scan of the images in cve-images.txt -> .cve-work/
 │   ├── cve-report.py              used by cve-scan.sh
-│   └── linear-sync.py             scan results -> Linear issues
-├── backlog/                       Linear client, CVE issue text
+│   └── linear-sync.py             scan results and GitHub alerts -> Linear issues
+├── backlog/                       Linear client, issue text for scans (cve.py) and GitHub alerts
 ├── .github/workflows/
 │   ├── cve-to-linear.yml          daily: scan the baseline images, then sync to Linear
 │   └── report-cves-to-linear.yml  called by each app repo when it builds new baseline images
@@ -36,7 +43,8 @@ labels:
 | `retail-store-sample-app`, `microservices-demo`, `opentelemetry-demo` | app repo |
 | `service-cart`, `service-ui`, ... | the service it changes |
 | `severity-critical`, `severity-high`, ... | highest CVE severity (CVE issues; also set as priority) |
-| `cve-scan` | created and kept up to date by the CVE scan; don't edit by hand |
+| `cve-scan` | created and kept up to date by the sync; don't edit by hand |
+| `container-scan`, `dependabot`, `code-scanning`, `secret-scanning` | what found it |
 | `closed-by-cve-scan` | closed by the scan because a rescan found no fixable CVEs left |
 | `needs-cloud-env` | cannot run on Docker Desktop; use the EKS test environment |
 
@@ -55,6 +63,14 @@ scans every image in `scripts/cve-images.txt` with Trivy, then:
 - it relates to the other issues on the same service, and is blocked by the MOD issue when the
   fix needs a major Spring Boot or Node.js upgrade
 - an image that fails to scan leaves its issue as it is
+
+### GitHub alerts
+
+The same daily workflow then reads the open Dependabot, code scanning and secret scanning alerts of
+the three app repos and syncs them the same way. It needs a `SECURITY_ALERTS_TOKEN` secret: a
+fine-grained token for the three app repos with read access to **Dependabot alerts**, **Code
+scanning alerts** and **Secret scanning alerts**. Without it this step only warns. Locally:
+`scripts/linear-sync.py --github-alerts` (uses your `gh` login).
 
 ### From the app repos
 
@@ -76,5 +92,6 @@ To run it locally (needs Docker), put the same settings in `.env` at the repo ro
 scripts/cve-scan.sh                     # -> .cve-work/<repo>/reports/<component>/report.json
 scripts/linear-sync.py                  # dry run: what would change in Linear
 scripts/linear-sync.py --apply          # do it
+scripts/linear-sync.py --reports /nonexistent --github-alerts   # only GitHub's alerts, dry run
 python3 -m unittest discover -s tests   # offline tests
 ```
