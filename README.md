@@ -15,7 +15,9 @@ demo-todo-items/
 │   ├── cve-report.py              used by cve-scan.sh
 │   └── linear-sync.py             scan results -> Linear issues
 ├── backlog/                       Linear client, CVE issue text
-├── .github/workflows/cve-to-linear.yml   daily: scan, then sync to Linear
+├── .github/workflows/
+│   ├── cve-to-linear.yml          daily: scan the baseline images, then sync to Linear
+│   └── report-cves-to-linear.yml  called by each app repo when it builds new baseline images
 ├── RUN_RECORD_TEMPLATE.md         copy per story run
 └── tests/
 ```
@@ -54,7 +56,17 @@ scans every image in `scripts/cve-images.txt` with Trivy, then:
   fix needs a major Spring Boot or Node.js upgrade
 - an image that fails to scan leaves its issue as it is
 
-It needs repository secret `LINEAR_API_KEY` and variable `LINEAR_TEAM` (`KIS`). Nothing is
+### From the app repos
+
+Each app repo's `torque-ephemeral` workflow scans the images it builds. When it pushes new
+baseline images (a push to `demo-baseline-v1`), it calls `report-cves-to-linear.yml` here with
+that run's scan results, which updates the CVE issues for those components right away, in the
+same way as the daily scan. Pull request builds never touch Linear. Each app repo needs the
+`LINEAR_API_KEY` secret; without it the job only warns.
+
+### Settings
+
+The daily workflow needs repository secret `LINEAR_API_KEY` and variable `LINEAR_TEAM` (`KIS`). Nothing is
 committed; the scan reports are kept as a 30-day run artifact.
 
 To run it locally (needs Docker), put the same settings in `.env` at the repo root (git-ignored;

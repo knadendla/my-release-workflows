@@ -1,0 +1,92 @@
+name: Report CVEs to Linear
+
+# Called by each app repo's torque-ephemeral workflow after it scans the baseline images it just
+# built (push to demo-baseline-v1). Takes that run's Trivy results (artifact cve-results, one
+# <component>.json per image) and creates or updates the CVE-<APP>-<COMPONENT> issue in the app's
+# Linear project; a component rescanned with no fixable CVEs left gets its issue closed. Only the
+# components in the artifact are touched.
+#
+# In the app repo:
+#   cve-to-linear:
+#     needs: [plan, scan-images]
+#     if: ${{ always() && needs.plan.outputs.update_baseline == 'true'
+#         && contains(fromJSON('["success","failure"]'), needs.scan-images.result) }}
+#     uses: knadendla/demo-todo-items/.github/workflows/report-cves-to-linear.yml@<sha>
+#     with:
+#       repo: retail-store-sample-app
+#     secrets:
+#       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+#
+# Without the LINEAR_API_KEY secret it only writes the reports and warns.
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: App repo name (retail-store-sample-app, microservices-demo, opentelemetry-demo)
+        type: string
+        required: true
+      artifact:
+        description: Artifact with the Trivy JSON scans, one <component>.json per image
+        type: string
+        default: cve-results
+      linear_team:
+        description: Linear team key
+        type: string
+        default: KIS
+      tools_ref:
+        description: Branch or SHA of demo-todo-items to run the scripts from
+        type: string
+        default: main
+    secrets:
+      LINEAR_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: CVE issues in Linear
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the CVE scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: knadendla/demo-todo-items
+          ref: ${{ inputs.tools_ref }}
+          path: tools
+          persist-credentials: false
+      - name: Download the scan results
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: ${{ inputs.artifact }}
+          path: cve-results
+      - name: Write the CVE reports
+        env:
+          REPO: ${{ inputs.repo }}
+        run: |
+          mkdir -p "raw/$REPO"
+          for scan in cve-results/*.json; do
+            [ -s "$scan" ] || continue  # an image that failed to scan leaves its issue as it is
+            component=$(basename "$scan" .json)
+            cp "$scan" "raw/$REPO/$component.json"
+            # image, digest, scanner: the lines cve-report.py reads
+            jq -r '.ArtifactName,
+                   ((.Metadata.RepoDigests // [])[0] // "" | split("@") | .[1] // ""),
+                   "trivy \(.Trivy.Version // "")"' "$scan" > "raw/$REPO/$component.meta"
+          done
+          python3 tools/scripts/cve-report.py --raw raw --reports reports
+          echo "### CVE reports: $(find "raw/$REPO" -name '*.json' | wc -l | tr -d ' ') images from $REPO" >> "$GITHUB_STEP_SUMMARY"
+      - name: Create or update the Linear issues
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINEAR_TEAM: ${{ inputs.linear_team }}
+          GH_TOKEN: ${{ github.token }}  # read the app repo's file tree for the issues' code pointers
+        run: |
+          if [ -z "$LINEAR_API_KEY" ]; then
+            echo "::warning::LINEAR_API_KEY secret not set in this repository; Linear not updated"
+            exit 0
+          fi
+          python3 tools/scripts/linear-sync.py --reports reports --apply | tee sync.log
+          { echo '```'; cat sync.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
