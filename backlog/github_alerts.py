@@ -69,7 +69,11 @@ ready to merge only when they pass.
 
 ## Instructions
 
-Start from the recorded baseline SHA. Create a separate story branch and implement only this requirement. Preserve existing integrations. Run applicable unit, integration and end-to-end tests. Open a PR against demo-baseline-v1 and leave it unmerged. Never modify main or the baseline. Report test evidence and any limitations. Deploy only to the approved test environment.
+Start from the recorded baseline SHA. Create a separate story branch and implement only this requirement.
+
+Put this Linear issue's key (for example KIS-12) in the branch name or the PR title: Linear then moves the issue to In Progress and In Review and links the PR. Do not close the issue yourself; it closes when the baseline scan no longer finds these findings after the fix is merged.
+
+Preserve existing integrations. Run applicable unit, integration and end-to-end tests. Open a PR against demo-baseline-v1 and leave it unmerged. Never modify main or the baseline. Report test evidence and any limitations. Deploy only to the approved test environment.
 
 Regression commands (run from the repository root):
 
@@ -217,6 +221,10 @@ code and load it from configuration or a secret store instead. The secret is not
 
 - The credential is revoked and replaced; the alert is closed as revoked.
 - The code reads the new value from configuration, not from a committed file.
+
+## Tracking
+
+Put this Linear issue's key (for example KIS-12) in the branch name or the PR title: Linear then moves the issue to In Progress and In Review and links the PR. Do not close the issue yourself; it closes when the baseline scan no longer finds this alert after the fix is merged.
 """
         stories.append({"id": sid, "source": "secret-scanning", "repo": repo, "component": "root", "severity": "CRITICAL",
                         "title": f"Revoke the exposed {a.get('secret_type_display_name') or 'secret'}",

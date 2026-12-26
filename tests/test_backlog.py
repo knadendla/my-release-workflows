@@ -112,12 +112,15 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.kinds([], {self.sid}, open_issue), [("close", self.sid)])
         self.assertEqual(self.kinds([], set(), open_issue), [])  # image failed to scan: leave it
 
-    def test_reopen_only_what_the_sync_closed(self):
+    def test_done_is_reopened_while_still_found_but_canceled_is_not(self):
         h = sync.wanted_hash(self.s)
         by_sync = issue("KIS-2", ["cve-scan"], done=True, closed_by_sync=True, hash=h)
         self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: by_sync}), [("reopen", self.sid)])
         by_person = issue("KIS-2", ["cve-scan"], done=True, hash=h)
-        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: by_person}), [])
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: by_person}), [("reopen", self.sid)])
+        canceled = dict(issue("KIS-2", ["cve-scan"], done=True, hash=h), canceled=True)
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: canceled}), [])
+        self.assertIn("in the branch name or the PR title", self.s["markdown"])
 
     def test_links_same_repo_only_and_major_upgrade_blocks(self):
         repo = "retail-store-sample-app"

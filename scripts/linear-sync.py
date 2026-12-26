@@ -16,7 +16,8 @@ acceptance criteria, instructions), so Devin can work it straight from Linear. T
 
   - creates the issue when a component gets fixable CVEs, and updates it when they change
   - closes it, with a comment, when a rescanned image has no fixable CVEs left; reopens it if
-    they come back (only issues it closed itself: label closed-by-cve-scan)
+    they come back. An issue marked Done by hand is reopened, with a comment, while the scan still
+    finds it in demo-baseline-v1 (Done means gone from baseline); Canceled issues are left alone
   - relates it to the other issues on the same service (service-<component> label, same repo),
     and marks it blocked by the MOD issue when a fix needs a major Spring Boot or Node.js upgrade
 
@@ -88,6 +89,7 @@ def issue_view(n: dict) -> dict:
     lbls = [l["name"] for l in n["labels"]["nodes"]]
     return {"id": n["id"], "key": n["identifier"], "title": n["title"], "labels": lbls,
             "done": n["state"]["type"] in ("completed", "canceled"),
+            "canceled": n["state"]["type"] == "canceled",  # deliberately not fixed: never reopened
             "closed_by_sync": CLOSED_BY_SYNC in lbls,
             "hash": content_hash(n["title"], [l for l in lbls if l != CLOSED_BY_SYNC], n["description"] or ""),
             "relations": [(r["type"], r["relatedIssue"]["identifier"]) for r in n["relations"]["nodes"]]}
@@ -106,7 +108,8 @@ def plan(stories: list[dict], scanned: set[str], issues: dict[str, dict]) -> lis
         if issue is None:
             actions.append(("create", s, None))
             continue
-        if issue["done"] and issue["closed_by_sync"]:
+        if issue["done"] and not issue.get("canceled"):
+            # Done means gone from baseline: the scan still finds it, so it is not done
             actions.append(("reopen", s, issue))
         if issue["hash"] != wanted_hash(s):
             actions.append(("update", s, issue))
@@ -260,7 +263,15 @@ def main() -> None:
                                "labelIds": [label_id(l) for l in labels(s) + keep],
                                "priority": PRIORITY.get(s["severity"], 0)})
             elif kind == "reopen":
-                comment(issue, "CVE scan: fixable CVEs are back in this image; reopened.")
+                if issue["closed_by_sync"]:
+                    comment(issue, "Security scan: the findings are back in demo-baseline-v1; reopened.")
+                else:
+                    still = ", ".join(f"{p['package']} (upgrade to {p['upgrade_to']})"
+                                      for p in s.get("packages_to_fix", [])[:8] if p.get("upgrade_to") not in ("", "0"))
+                    comment(issue, "Security scan: this issue was marked Done, but the latest scan of "
+                                   "demo-baseline-v1 still finds it" + (f": {still}" if still else "") + ". Reopened; "
+                                   "it closes by itself once a scan finds the fix in baseline. To accept the risk "
+                                   "instead, set it to Canceled.")
                 update(issue, {"stateId": first_state["unstarted"],
                                "labelIds": [label_id(l) for l in labels(s)]})
             elif kind == "close":
