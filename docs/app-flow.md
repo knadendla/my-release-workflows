@@ -7,20 +7,39 @@ commit of this repo; the scripts it runs are in `scripts/flow/`.
 
 ## Stages
 
-| # | Job | Runs on | What happens |
-| --- | --- | --- | --- |
-| 1 | Plan | always | which components changed since the base (all with `rebuild_all`, or with no baseline image yet) |
-| 2 | Unit tests (`<component>`) | changed components | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow |
-| 3 | Build and store (`<component>`) | changed components | image pushed to GHCR (docker build, or the app's build script) |
-| 4 | CVE scan (`<component>`) | changed components | Trivy report (`cve-<component>` artifact) and the **CVE gate** |
-| 4b | Linear check | pull requests | open security issues in Linear within the app's limits (**Linear check**) |
-| 5 | Version the images | when images were built | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests |
-| 6 | Launch (`branch`) | always | Torque environment from this branch, latest version of every component |
-| 7 | Test (`branch`) | always | verification suite against the environment URL, scored against `MIN_PASS_RATE` |
-| 8 | Report to Linear (`<component>`, GitHub alerts) | baseline branch | each component's scan to its own Linear issue, after the test passed |
-| 9 | Promote and release | baseline branch | images become `:baseline`, GitHub Release |
-| 9 | Ready to merge → Approval → Merge | pull requests | the merge decision, below |
-| | Flow summary | always | one table on the run page with every stage and its result |
+Pushes to the baseline branch and pull requests run the same stages in the same order; only the
+last step differs: the baseline branch releases, a pull request merges.
+
+```mermaid
+flowchart LR
+  plan[Plan] --> unit[Unit tests<br/>per component] --> build[Build and store<br/>per component] --> scan[CVE scan + CVE gate<br/>per component]
+  scan --> version[Version the images] --> linear[Report to Linear<br/>per component + GitHub alerts]
+  linear --> launch[Launch<br/>Torque] --> test[Test<br/>verification suite] --> check[Linear check]
+  check -->|demo-baseline-v1| release[Promote and release]
+  check -->|pull request| ready{Ready to merge}
+  ready -->|pass| merge[Merge]
+  ready -->|hold| approval[Approval<br/>merge-approval] -->|approved| merge
+  ready -->|fail| blocked[Blocked]
+  merge -.->|starts the baseline run| plan
+```
+
+| # | Job | What happens | Baseline branch | Pull request |
+| --- | --- | --- | --- | --- |
+| 1 | Plan | which components changed (all with `rebuild_all`, or with no baseline image yet); the version | ✅ | ✅ |
+| 2 | Unit tests (`<component>`) | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow | ✅ | ✅ |
+| 3 | Build and store (`<component>`) | image pushed to GHCR (docker build, or the app's build script) | ✅ | ✅ |
+| 4 | CVE scan (`<component>`) | Trivy report (`cve-<component>`, named after the version) and the **CVE gate** | ✅ | ✅ |
+| 5 | Version the images | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests | ✅ | ✅ |
+| 6 | Report to Linear (`<component>`, GitHub alerts) | each component's scan to its own Linear issue, with the version | updates Linear | preview only |
+| 7 | Launch (`branch`) | Torque environment from this branch, latest version of every component | ✅ | ✅ |
+| 8 | Test (`branch`) | verification suite against the environment URL, scored against `MIN_PASS_RATE` | ✅ | ✅ |
+| 9 | Linear check | open security issues in Linear within the app's limits | warns | blocks |
+| 10 | Promote and release / Ready to merge | images become `:baseline` + GitHub Release / the merge decision below | release | merge |
+| | Flow summary | one table on the run page with every stage and its result | ✅ | ✅ |
+
+On a pull request Report to Linear only shows what would change: an unmerged change must not
+rewrite or close the baseline's issues. When the CVE gate breaks the build there is no version, and
+the findings go to Linear (or the preview) right away.
 
 Every environment deploys the latest version of each component: the ones the branch changed at
 this run's version, every other one at `:baseline`, which is the newest release that lists it.
@@ -62,12 +81,12 @@ hand. `AUTO_MERGE=false` turns automatic merging off (the label and comment stil
 On a pull request the PR is blocked and the comment lists the new CVE ids. On the baseline branch
 the release stops and the findings go to Linear at once, so the next run knows them.
 
-**Linear check** (`scripts/flow/linear-gate.sh`, pull requests only), when the app sets
+**Linear check** (`scripts/flow/linear-gate.sh`, after Test), when the app sets
 `LINEAR_MAX_OPEN`, e.g. `critical=0,high=3` (or `total=10`): counts the app's open security issues
 in Linear (label `cve-scan`: CVE-, DEP-, CODE-, SECRET- issues) by severity and blocks the merge
 above the limits, unless the pull request names one of those issues in its title or branch
-(e.g. `fix(catalog): ... (KIS-78)`), so the fixes can merge. It never runs on the baseline branch,
-whose runs are what close those issues.
+(e.g. `fix(catalog): ... (KIS-78)`), so the fixes can merge. On the baseline branch it only warns:
+its runs are what release the fixes and close those issues.
 
 Both read Linear with the app's `LINEAR_API_KEY` secret.
 

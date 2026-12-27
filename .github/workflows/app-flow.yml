@@ -201,6 +201,7 @@ jobs:
       baseline_inputs: ${{ steps.plan.outputs.baseline_inputs }}
       changed: ${{ steps.plan.outputs.changed }}
       variants: ${{ steps.names.outputs.variants }}
+      version: ${{ steps.names.outputs.version }}
       shared_tag: ${{ steps.plan.outputs.shared_tag }}
     steps:
       - name: Checkout code
@@ -232,10 +233,13 @@ jobs:
           fi
           echo "image_repository=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "build_tag=b${RUN_NUMBER}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          # the baseline branch gets a release version; anything else a release candidate of this build
           if [ "$EVENT" != "pull_request" ] && [ "$REF_NAME" = "$BASELINE_BRANCH" ]; then
             echo "update_baseline=true" >> "$GITHUB_OUTPUT"
+            echo "version=v$(date -u +%Y.%m.%d)-${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           else
             echo "update_baseline=false" >> "$GITHUB_OUTPUT"
+            echo "version=rc-b${RUN_NUMBER}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
           fi
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -400,6 +404,16 @@ jobs:
         run: |
           .flow-tools/scripts/flow/cve-gate.sh "$APP" "$NAME" "cve-results/$NAME.json" "$SEVERITIES" "$MODE" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Name the report after the version this image will get
+        if: ${{ always() }}
+        env:
+          BASELINE_REF: ${{ matrix.baseline_ref }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          [ -s "cve-results/$NAME.json" ] || exit 0
+          versioned="${BASELINE_REF/:baseline/:$VERSION}"
+          jq --arg r "$versioned" '.ArtifactName = $r' "cve-results/$NAME.json" > report.json
+          mv report.json "cve-results/$NAME.json"
       - name: Upload the scan result
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -426,15 +440,12 @@ jobs:
       RUN_NUMBER: ${{ github.run_number }}
       BUILD_TAG: ${{ needs.plan.outputs.build_tag }}
     steps:
-      - name: Pick the version
+      - name: Use the version from Plan
         id: version
+        env:
+          PLANNED: ${{ needs.plan.outputs.version }}
         run: |
-          # demo-baseline-v1: a release version; anything else: a release candidate of this build
-          if [ "$UPDATE_BASELINE" = "true" ]; then
-            version="v$(date -u +%Y.%m.%d)-$RUN_NUMBER"
-          else
-            version="rc-$BUILD_TAG"
-          fi
+          version="$PLANNED"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "### Version: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Log in to GHCR
@@ -454,9 +465,57 @@ jobs:
             echo "- \`$versioned\`" >> "$GITHUB_STEP_SUMMARY"
           done
 
+  cve-to-linear:
+    name: Report to Linear (${{ matrix.name }})
+    needs: [plan, scan-images, tag]
+    # Right after Version, so each component's Linear issue records the versioned image. On the
+    # baseline branch it creates, updates or closes the issue; on a pull request it only previews
+    # what would change (an unmerged change must not rewrite the baseline's issues). When the CVE
+    # gate breaks the build there is no version, and the findings are reported right away.
+    if: >-
+      ${{ always() && needs.plan.outputs.matrix != '[]'
+      && (needs.tag.result == 'success' || needs.scan-images.result == 'failure') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read
+      security-events: read # code scanning alerts
+    uses: ./.github/workflows/report-cves-to-linear.yml
+    with:
+      repo: ${{ inputs.app }}
+      artifact: cve-${{ matrix.name }}
+      github_alerts: false
+      apply: ${{ needs.plan.outputs.update_baseline == 'true' }}
+      tools_ref: ${{ inputs.tools_ref }}
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+
+  alerts-to-linear:
+    name: Report to Linear (GitHub alerts)
+    needs: [plan, scan-images, tag]
+    # The repo's Dependabot, code scanning (CodeQL) and secret scanning alerts; changes Linear on the
+    # baseline branch, previews on pull requests.
+    if: >-
+      ${{ always() && needs.plan.result == 'success'
+      && needs.tag.result != 'cancelled' && needs.scan-images.result != 'cancelled' }}
+    permissions:
+      contents: read
+      security-events: read # code scanning alerts
+    uses: ./.github/workflows/report-cves-to-linear.yml
+    with:
+      repo: ${{ inputs.app }}
+      artifact: ""
+      apply: ${{ needs.plan.outputs.update_baseline == 'true' }}
+      tools_ref: ${{ inputs.tools_ref }}
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
+
   launch:
     name: Launch (${{ matrix.variant }})
-    needs: [plan, build, tag]
+    needs: [plan, build, tag, cve-to-linear, alerts-to-linear]
     # Deploys the blueprint with Torque and hands the URL to the test job. Until Torque is connected
     # (TORQUE_SPACE unset) it is a placeholder that prints what it would launch.
     if: >-
@@ -688,57 +747,16 @@ jobs:
           torque_hostname: ${{ inputs.torque_hostname || 'portal.qtorque.io' }}
           environment_id: ${{ env.ENV_ID }}
 
-  cve-to-linear:
-    name: Report to Linear (${{ matrix.name }})
-    needs: [plan, scan-images, test]
-    # demo-baseline-v1 only, after the end-to-end test passed: each component's CVE scan goes to its
-    # own Linear issue. When a scan blocks the flow (CVE_FAIL_SEVERITY) the test never runs, so the
-    # findings are reported right away. Pull requests never touch Linear.
-    if: >-
-      ${{ always() && needs.plan.outputs.update_baseline == 'true' && needs.plan.outputs.matrix != '[]'
-      && (needs.test.result == 'success' || needs.scan-images.result == 'failure') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    permissions:
-      contents: read
-      security-events: read # code scanning alerts
-    uses: ./.github/workflows/report-cves-to-linear.yml
-    with:
-      repo: ${{ inputs.app }}
-      artifact: cve-${{ matrix.name }}
-      github_alerts: false
-      tools_ref: ${{ inputs.tools_ref }}
-    secrets:
-      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-
-  alerts-to-linear:
-    name: Report to Linear (GitHub alerts)
-    needs: [plan, scan-images, test]
-    # The repo's Dependabot, code scanning (CodeQL) and secret scanning alerts, once per baseline run.
-    if: >-
-      ${{ always() && needs.plan.outputs.update_baseline == 'true'
-      && (needs.test.result == 'success' || needs.scan-images.result == 'failure') }}
-    permissions:
-      contents: read
-      security-events: read # code scanning alerts
-    uses: ./.github/workflows/report-cves-to-linear.yml
-    with:
-      repo: ${{ inputs.app }}
-      artifact: ""
-      tools_ref: ${{ inputs.tools_ref }}
-    secrets:
-      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-      SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
-
   linear-check:
     name: Linear check
-    needs: [plan]
-    # Pull requests only, when the app sets LINEAR_MAX_OPEN: counts the app's open security issues in
-    # Linear and blocks the merge above the limits, unless the pull request names one of them (a fix).
-    # Never on the baseline branch: its runs are what close those issues.
-    if: ${{ github.event_name == 'pull_request' && inputs.linear_max_open != '' }}
+    needs: [plan, test]
+    # The last gate, after Test, when the app sets LINEAR_MAX_OPEN: counts the app's open security
+    # issues in Linear. On a pull request it blocks the merge above the limits, unless the pull
+    # request names one of them (a fix). On the baseline branch it only warns: its runs are what
+    # release the fixes and close those issues.
+    if: >-
+      ${{ always() && inputs.linear_max_open != '' && needs.plan.result == 'success'
+      && needs.test.result != 'cancelled' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out the shared flow scripts
@@ -754,15 +772,23 @@ jobs:
           LIMITS: ${{ inputs.linear_max_open }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           PR_TEXT: ${{ github.event.pull_request.title }} ${{ github.head_ref }}
-        run: .flow-tools/scripts/flow/linear-gate.sh "$APP" "$LIMITS" | tee -a "$GITHUB_STEP_SUMMARY"
+          EVENT: ${{ github.event_name }}
+        run: |
+          if ! .flow-tools/scripts/flow/linear-gate.sh "$APP" "$LIMITS" | tee -a "$GITHUB_STEP_SUMMARY"; then
+            if [ "$EVENT" = pull_request ]; then exit 1; fi
+            echo "::warning::$APP is over its Linear limits; not blocking $BASELINE_BRANCH, whose runs release the fixes"
+          fi
 
   release:
     name: Promote and release
-    needs: [plan, build, scan-images, tag, launch, test]
-    # demo-baseline-v1 only, after the environment tests pass (simulated while Torque is not connected).
+    needs: [plan, build, scan-images, tag, cve-to-linear, alerts-to-linear, launch, test, linear-check]
+    # demo-baseline-v1 only, after the environment tests pass (simulated while Torque is not
+    # connected), the components were reported to Linear, and the Linear check ran.
     if: >-
       ${{ always() && needs.plan.outputs.update_baseline == 'true' && needs.tag.result == 'success'
-      && needs.launch.result == 'success' && needs.test.result == 'success' }}
+      && needs.launch.result == 'success' && needs.test.result == 'success'
+      && needs.cve-to-linear.result != 'failure' && needs.alerts-to-linear.result != 'failure'
+      && needs.linear-check.result != 'failure' && needs.linear-check.result != 'cancelled' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release and its tag
@@ -1061,18 +1087,18 @@ jobs:
             echo ""
             echo "| Stage | Result | Notes |"
             echo "| --- | --- | --- |"
-            row "1. Plan" plan "which components changed"
+            row "1. Plan" plan "which components changed; the version"
             row "2. Unit tests" unit-tests "per changed component"
             row "3. Build and store" build "images pushed to GHCR"
-            row "4. CVE scan" scan-images "one job per component, reports in \`cve-<component>\` artifacts"
-            row "4b. Linear check" linear-check "pull requests: open security issues within the app's limits"
+            row "4. CVE scan" scan-images "per component, with the CVE gate against Linear"
             row "5. Version the images" tag "${VERSION:-no new images}"
-            row "6. Launch" launch "$mode"
-            row "7. Test" test "verification suite, merge bar ${MIN_PASS_RATE:-90}%"
-            row "8. Report to Linear" cve-to-linear "per component, demo-baseline-v1 only, after the test"
-            row "8. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
-            row "9. Promote and release" release "demo-baseline-v1 only"
-            row "9. Ready to merge" ready-to-merge "pull requests only: pass, hold for approval, or fail"
-            row "10. Approval" approval "only when held: tests below the bar or simulated"
-            row "11. Merge" merge "pull requests into the baseline branch; starts the baseline run"
+            row "6. Report to Linear" cve-to-linear "per component; previews on pull requests"
+            row "6. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
+            row "7. Launch" launch "$mode"
+            row "8. Test" test "verification suite, merge bar ${MIN_PASS_RATE:-90}%"
+            row "9. Linear check" linear-check "open security issues within the app's limits"
+            row "10. Promote and release" release "demo-baseline-v1"
+            row "10. Ready to merge" ready-to-merge "pull requests: pass, hold for approval, or fail"
+            row "11. Approval" approval "only when held"
+            row "12. Merge" merge "pull requests; starts the baseline run"
           } >> "$GITHUB_STEP_SUMMARY"
