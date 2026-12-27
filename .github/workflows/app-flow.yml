@@ -6,7 +6,8 @@ name: App end-to-end flow
 #   Plan -> Unit tests (per component) -> Build and store -> CVE scan + new-CVE gate (per component)
 #   -> Version the images -> Report to Linear (per component; a preview on pull requests)
 #   -> Launch (Torque) -> Gates (one job per gate in the app's .github/flow/gates.yml)
-#   -> Promote and release (baseline branch) or Ready to merge -> Approval -> Merge (pull requests)
+#   -> Finish: release (baseline branch) or ready to merge -> approval -> merge (pull requests);
+#      a merge starts the baseline run, which releases it
 #   -> Flow summary
 #
 # What stays in the app repo: its components file, unit test script, Torque blueprint, and
@@ -1101,10 +1102,10 @@ jobs:
             row "6. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
             row "7. Launch" launch "$mode"
             row "8. Gates" gates "one job per gate, table below"
-            row "9. Promote and release" release "demo-baseline-v1"
-            row "9. Ready to merge" ready-to-merge "pull requests: pass, hold for approval, or fail"
-            row "10. Approval" approval "only when held"
-            row "11. Merge" merge "pull requests; starts the baseline run"
+            row "9. Finish: release" release "demo-baseline-v1: images become \`:baseline\`, GitHub Release ${VERSION:-}"
+            row "9. Finish: ready to merge" ready-to-merge "pull request: pass, hold for approval, or fail"
+            row "9. Finish: approval" approval "pull request, only when held"
+            row "9. Finish: merge" merge "pull request; starts the baseline run, which releases it"
             echo ""
             echo "### Gates"
             echo ""
