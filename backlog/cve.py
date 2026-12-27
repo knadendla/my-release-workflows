@@ -187,6 +187,10 @@ def story(report: dict) -> dict | None:
         for v in focus[:MAX_ROWS]
     ]
     more = f"\n\n{len(focus) - MAX_ROWS} more are not listed here." if len(focus) > MAX_ROWS else ""
+    # Every fixable CVE ID in the image, whatever the table shows: Linear search finds the issue by any
+    # of them, and the CVE gate (scripts/flow/cve-gate.sh) reads this list to tell new CVEs from known ones.
+    ids = sorted({v["id"] for v in vulns}, key=lambda i: (i.split("-")[0], [int(n) for n in re.findall(r"\d+", i)]))
+    all_ids = f"**All fixable CVE IDs in this image ({len(ids)}):** {', '.join(ids)}\n\n" if ids else ""
     found = (f"{crit} critical and {len(urgent) - crit} high CVEs have a fixed version" if urgent
              else f"No critical or high CVEs; {len(vulns)} lower-severity CVEs have a fixed version")
     md = f"""**Use case:** CVE remediation
@@ -209,7 +213,7 @@ or base image to the lowest compatible fixed version. Do not change behaviour.
 | --- | --- | --- | --- | --- | --- |
 {chr(10).join(rows)}{more}
 
-{code_section(repo, component, focus)}## Acceptance criteria
+{all_ids}{code_section(repo, component, focus)}## Acceptance criteria
 
 - A Trivy scan of the rebuilt `{component}` image no longer reports the CVEs above (the pull
   request's build job scans every image it builds).
