@@ -14,7 +14,8 @@ name: App end-to-end flow
 # Settings that live in the app repo's variables are passed in as inputs, so the app decides them.
 #
 # The caller must grant: contents: write, packages: write, pull-requests: write, issues: write,
-# security-events: read, actions: read; and pass secrets (secrets: inherit is fine):
+# security-events: read, actions: write; each app repo needs a merge-approval environment with its
+# reviewers (the hold after testing); and pass secrets (secrets: inherit is fine):
 # TORQUE_TOKEN, LINEAR_API_KEY, SECURITY_ALERTS_TOKEN (all optional).
 
 on:
@@ -128,7 +129,15 @@ on:
       cve_fail_severity:
         type: string
         default: ""
+      auto_merge:
+        description: Merge pull requests into the baseline branch once they pass (or are approved)
+        type: boolean
+        default: true
       # --- the app's manual-run options
+      base_ref:
+        description: Commit to compare with to find changed components (set by the Merge job)
+        type: string
+        default: ""
       rebuild_all:
         type: boolean
         default: false
@@ -223,7 +232,7 @@ jobs:
       - name: Decide which components to build
         id: plan
         env:
-          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || format('origin/{0}', env.BASELINE_BRANCH) }}
+          BASE_REF: ${{ inputs.base_ref || github.event.pull_request.base.sha || github.event.before || format('origin/{0}', env.BASELINE_BRANCH) }}
           BUILD_TAG: ${{ steps.names.outputs.build_tag }}
           IMAGE_TEMPLATE: ${{ steps.names.outputs.image_repository }}${{ inputs.image_template }}
           TAG_STYLE: ${{ inputs.tag_style }}
@@ -760,15 +769,21 @@ jobs:
   ready-to-merge:
     name: Ready to merge
     needs: [plan, unit-tests, build, scan-images, launch, test]
-    # Runs on every pull request, whatever happened before it, so that a required "Ready to merge"
-    # check can never be satisfied by a skipped job. It passes only when the CVE scan did not fail
-    # and the branch environment's tests reached MIN_PASS_RATE.
+    # Pull requests only. Decides what happens after the test:
+    #   pass - tests met MIN_PASS_RATE: merged automatically (Merge job)
+    #   hold - tests below the bar, simulated (Torque not connected) or no results: waits for a
+    #          reviewer on the merge-approval environment (Approval job), then merged
+    #   fail - unit tests, build or CVE scan failed: not merged, no approval can override it
+    # Runs whatever happened before it, so a required "Ready to merge" check is never skipped.
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read # download the environment test results
       issues: write # create the label
       pull-requests: write # label and comment on the pull request
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+      app_url: ${{ steps.decide.outputs.app_url }}
     env:
       GH_TOKEN: ${{ github.token }}
       LABEL: ${{ inputs.ready_to_merge_label || 'ready-to-merge' }}
@@ -784,6 +799,9 @@ jobs:
       SCAN: ${{ needs.scan-images.result }}
       ENV_RESULT: launch ${{ needs.launch.result }}, test ${{ needs.test.result }}
       TORQUE_SPACE: ${{ inputs.torque_space }}
+      AUTO_MERGE: >-
+        ${{ inputs.auto_merge && github.base_ref == inputs.baseline_branch
+        && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - name: Collect the environment results
         run: |
@@ -791,27 +809,40 @@ jobs:
           gh run download "$RUN_ID" --repo "$REPO" --pattern 'env-tests-*' --dir gates 2> /dev/null || true
           find gates -name gate.json -print
       - name: Decide and report
+        id: decide
         run: |
-          reasons=()
-          [ "$UNIT" = "failure" ] && reasons+=("unit tests failed")
-          [ "$BUILD" = "failure" ] && reasons+=("image build failed")
-          [ "$SCAN" = "failure" ] && reasons+=("CVE scan found blocking vulnerabilities")
+          blockers=() holds=()
+          [ "$UNIT" = "failure" ] && blockers+=("unit tests failed")
+          [ "$BUILD" = "failure" ] && blockers+=("image build failed")
+          [ "$SCAN" = "failure" ] && blockers+=("CVE scan found blocking vulnerabilities")
           branch=gates/env-tests-branch/gate.json
-          if [ -f "$branch" ]; then
-            jq -e '.ok' "$branch" > /dev/null \
-              || reasons+=("environment tests passed $(jq -r .rate "$branch")%, below the $MIN_PASS_RATE% bar")
-          else
-            reasons+=("the branch environment did not deploy or produce test results ($ENV_RESULT)")
+          app_url=""
+          if [ ! -f "$branch" ]; then
+            holds+=("the branch environment did not deploy or produce test results ($ENV_RESULT)")
+          elif jq -e '.simulated' "$branch" > /dev/null; then
+            holds+=("tests were simulated: Torque is not connected, so a person has to check this change")
+          elif ! jq -e '.ok' "$branch" > /dev/null; then
+            holds+=("environment tests passed $(jq -r .rate "$branch")%, below the $MIN_PASS_RATE% bar")
           fi
+          [ -f "$branch" ] && app_url=$(jq -r '.url' "$branch")
+          case "$app_url" in http*) ;; *) app_url="" ;; esac
+
+          if [ ${#blockers[@]} -gt 0 ]; then decision=fail
+          elif [ ${#holds[@]} -gt 0 ]; then decision=hold
+          else decision=pass; fi
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          echo "app_url=$app_url" >> "$GITHUB_OUTPUT"
 
           expires=$(date -u -d "+$DURATION minutes" '+%H:%M UTC')
           {
             echo "<!-- torque-env-report -->"
-            if [ ${#reasons[@]} -eq 0 ]; then
-              echo "## ✅ Ready to merge"
-            else
-              echo "## ❌ Not ready to merge"
-            fi
+            case "$decision-$AUTO_MERGE" in
+              pass-true) echo "## ✅ Ready to merge: merging automatically" ;;
+              pass-*) echo "## ✅ Ready to merge" ;;
+              hold-true) echo "## ⏸ Waiting for approval, then merging automatically" ;;
+              hold-*) echo "## ⏸ Waiting for approval" ;;
+              *) echo "## ❌ Not ready to merge" ;;
+            esac
             echo ""
             echo "Commit \`${SHA:0:7}\` · merge bar: **$MIN_PASS_RATE%** of environment tests passing · [pipeline run]($RUN_URL)"
             echo ""
@@ -824,11 +855,6 @@ jobs:
               done
               echo ""
             fi
-            if [ -z "$TORQUE_SPACE" ]; then
-              echo "> **Simulated:** Torque is not connected yet, so the environment launch and the UI tests"
-              echo "> were placeholders. These are the versions that would be deployed."
-              echo ""
-            fi
             if [ -f gates/env-tests-branch/versions.md ]; then
               echo "**Versions deployed**"
               echo ""
@@ -836,10 +862,16 @@ jobs:
               echo ""
             fi
             echo "Unit tests: \`$UNIT\` · Build: \`$BUILD\` · CVE scan: \`$SCAN\` (reports in the \`cve-<component>\` artifacts)"
-            if [ ${#reasons[@]} -gt 0 ]; then
+            if [ ${#blockers[@]} -gt 0 ]; then
               echo ""
               echo "**Blocking:**"
-              for r in "${reasons[@]}"; do echo "- $r"; done
+              for r in "${blockers[@]}"; do echo "- $r"; done
+            elif [ ${#holds[@]} -gt 0 ]; then
+              echo ""
+              echo "**Needs approval:**"
+              for r in "${holds[@]}"; do echo "- $r"; done
+              echo ""
+              echo "Try the environment, then approve or reject the **merge-approval** step in the [pipeline run]($RUN_URL)."
             fi
           } > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
@@ -854,14 +886,75 @@ jobs:
           fi
 
           gh label create "$LABEL" --repo "$REPO" --color 0E8A16 \
-            --description "Deployed to Torque and met the environment test pass rate" 2> /dev/null || true
-          if [ ${#reasons[@]} -eq 0 ]; then
+            --description "Met the end-to-end flow's merge bar, or was approved" 2> /dev/null || true
+          if [ "$decision" = pass ]; then
             gh pr edit "$PR" --repo "$REPO" --add-label "$LABEL"
           else
             gh pr edit "$PR" --repo "$REPO" --remove-label "$LABEL" || true
-            for r in "${reasons[@]}"; do echo "::error::$r"; done
-            exit 1
           fi
+          for r in "${blockers[@]}"; do echo "::error::$r"; done
+          for r in "${holds[@]}"; do echo "::warning::$r"; done
+          [ "$decision" != fail ]
+
+  approval:
+    name: Approval
+    needs: [ready-to-merge]
+    # The hold: a reviewer of the merge-approval environment tries the URL and approves or rejects.
+    if: ${{ always() && needs.ready-to-merge.outputs.decision == 'hold' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: merge-approval
+      url: ${{ needs.ready-to-merge.outputs.app_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+    permissions:
+      issues: write
+      pull-requests: write # add the label once approved
+    steps:
+      - name: Record the approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ inputs.ready_to_merge_label || 'ready-to-merge' }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr edit "$PR" --repo "$REPO" --add-label "$LABEL"
+          echo "### Approved for merge" >> "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    name: Merge
+    needs: [ready-to-merge, approval]
+    # Merges once the tests met the bar or a reviewer approved, only into the baseline branch,
+    # only from this repository, and only the commit that was tested. A merge made with the job
+    # token does not start push workflows, so this starts the baseline run itself.
+    if: >-
+      ${{ always() && inputs.auto_merge && needs.ready-to-merge.result == 'success'
+      && (needs.ready-to-merge.outputs.decision == 'pass' || needs.approval.result == 'success')
+      && github.base_ref == inputs.baseline_branch
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # merge
+      pull-requests: write # merge
+      actions: write # start the baseline run
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+    steps:
+      - name: Merge the pull request
+        run: |
+          gh pr merge "$PR" --repo "$REPO" --merge --match-head-commit "$SHA"
+          echo "### Merged #$PR (\`${SHA:0:7}\`) into $BASELINE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
+      - name: Start the baseline run
+        run: |
+          workflow=${WORKFLOW_REF%@*}
+          workflow=${workflow##*/}
+          gh workflow run "$workflow" --repo "$REPO" --ref "$BASELINE_BRANCH" -f base_ref="$BASE_SHA"
+          echo "Started $workflow on $BASELINE_BRANCH (changes since \`${BASE_SHA:0:7}\`)" >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR" --repo "$REPO" --body \
+            "Merged by the end-to-end flow; the $BASELINE_BRANCH run that versions, tests and releases it has started."
 
   summary:
     name: Flow summary
@@ -878,6 +971,8 @@ jobs:
         test,
         release,
         ready-to-merge,
+        approval,
+        merge,
       ]
     # One table on the run page: every stage of the flow and how it ended.
     if: ${{ always() }}
@@ -912,5 +1007,7 @@ jobs:
             row "8. Report to Linear" cve-to-linear "per component, demo-baseline-v1 only, after the test"
             row "8. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
             row "9. Promote and release" release "demo-baseline-v1 only"
-            row "9. Ready to merge" ready-to-merge "pull requests only"
+            row "9. Ready to merge" ready-to-merge "pull requests only: pass, hold for approval, or fail"
+            row "10. Approval" approval "only when held: tests below the bar or simulated"
+            row "11. Merge" merge "pull requests into the baseline branch; starts the baseline run"
           } >> "$GITHUB_STEP_SUMMARY"
