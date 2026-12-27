@@ -31,7 +31,7 @@ ok=true simulated=false detail="" extra='{}'
 case "$kind" in
   verification-suite)
     if [ "${SIMULATED:-false}" = true ]; then
-      simulated=true detail="simulated: Torque is not connected, no environment to test"
+      simulated=true detail="Torque is not connected, no environment to test"
     else
       types=$(field types) min=$(field min_pass_rate)
       (
@@ -48,7 +48,7 @@ case "$kind" in
 
   command)
     if [ "${SIMULATED:-false}" = true ]; then
-      simulated=true detail="simulated: Torque is not connected, no environment to test"
+      simulated=true detail="Torque is not connected, no environment to test"
     elif bash -c "$(field run)" > "$out/output.log" 2>&1; then
       detail="passed"
     else
@@ -59,11 +59,17 @@ case "$kind" in
   linear)
     if [ -z "${LINEAR_API_KEY:-}" ]; then
       ok=false detail="LINEAR_API_KEY is not set in this repository, so Linear cannot be checked"
-    elif "$here/linear-gate.sh" "$APP" "$(field max_open)" > "$out/report.md"; then
-      detail="within $(field max_open)"
     else
-      ok=false detail="over $(field max_open)"
-      [ "$EVENT" != pull_request ] && detail="$detail (baseline branch: warning only)"
+      # linear-gate.sh: 0 within the limits, 1 over them, anything else could not read Linear
+      code=0
+      "$here/linear-gate.sh" "$APP" "$(field max_open)" > "$out/report.md" 2> "$out/error.log" || code=$?
+      counts=$(grep -E '^\| (critical|high|medium|low|total) ' "$out/report.md" | awk -F'|' '{gsub(/ /,""); printf "%s%s %s", sep, $2, $3; sep=", "}' || true)
+      case "$code" in
+        0) detail="within $(field max_open) (open: ${counts:-none})" ;;
+        1) ok=false detail="over $(field max_open) (open: $counts)"
+           [ "$EVENT" != pull_request ] && detail="$detail (baseline branch: warning only)" ;;
+        *) ok=false detail="could not read Linear (exit $code): $(tail -1 "$out/error.log" | cut -c1-150)" ;;
+      esac
     fi
     cat "$out/report.md" 2> /dev/null >&2 || true ;;
 
