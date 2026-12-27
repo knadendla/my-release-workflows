@@ -71,7 +71,7 @@ Each app repo reports its own findings to its own Linear project through
 
 | In the app repo | When | Reports |
 |---|---|---|
-| `torque-ephemeral`, job `cve-to-linear` | a push to `demo-baseline-v1` builds new baseline images | that run's container scan, and the repo's GitHub alerts |
+| `end-to-end-app-flow` (the shared [`app-flow.yml`](docs/app-flow.md)), jobs `Report to Linear (<component>)` and `Report to Linear (GitHub alerts)` | a run on `demo-baseline-v1` built new images and passed its test | each component's container scan, and the repo's GitHub alerts |
 | `security-to-linear` | every morning, and from the Actions tab | a fresh Trivy scan of the repo's `:baseline` images, and its GitHub alerts (Dependabot, code scanning, secret scanning) |
 
 Pull request builds never touch Linear. Each app repo needs secret `LINEAR_API_KEY`, and for
