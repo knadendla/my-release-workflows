@@ -15,7 +15,7 @@ name: App end-to-end flow
 #
 # The caller must grant: contents: write, packages: write, pull-requests: write, issues: write,
 # security-events: read, actions: write; each app repo needs a merge-approval environment with its
-# reviewers (the hold after testing); and pass secrets (secrets: inherit is fine):
+# reviewers (the hold after testing); LINEAR_API_KEY also feeds the CVE gate and the Linear check; and pass secrets (secrets: inherit is fine):
 # TORQUE_TOKEN, LINEAR_API_KEY, SECURITY_ALERTS_TOKEN (all optional).
 
 on:
@@ -127,6 +127,15 @@ on:
         type: string
         default: ""
       cve_fail_severity:
+        description: Severities whose fixable CVEs break the build, e.g. CRITICAL,HIGH (empty = off)
+        type: string
+        default: ""
+      cve_fail_mode:
+        description: new (only CVEs not yet in the component's Linear issue break the build) or any
+        type: string
+        default: ""
+      linear_max_open:
+        description: Pull requests are blocked above these open Linear security issues, e.g. critical=0,high=3
         type: string
         default: ""
       auto_merge:
@@ -166,6 +175,11 @@ on:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    # bash with pipefail: a check piped into tee (cve-gate.sh | tee ...) must still fail its step
+    shell: bash
 
 env:
   BASELINE_BRANCH: ${{ inputs.baseline_branch }}
@@ -339,9 +353,15 @@ jobs:
     env:
       NAME: ${{ matrix.name }}
       REF: ${{ matrix.ref }}
-      FAIL_ON: ${{ inputs.cve_fail_severity }}
       TRIVY_IMAGE: aquasec/trivy:0.77.0
     steps:
+      - name: Check out the shared flow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: knadendla/demo-todo-items
+          ref: ${{ inputs.tools_ref }}
+          path: .flow-tools
+          persist-credentials: false
       - name: Pick the weekly database cache key
         id: week
         run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
@@ -368,15 +388,18 @@ jobs:
               + " | \([$v[]|select(.Severity=="MEDIUM")]|length) | \([$v[]|select(.Severity=="LOW")]|length)"
               + " | \([$v[]|select(.FixedVersion != null and .FixedVersion != "")]|length) |"' "cve-results/$NAME.json"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$FAIL_ON" ]; then
-            blocking=$(jq --arg s "$FAIL_ON" '[.Results[]?.Vulnerabilities[]?
-              | select((.Severity as $x | ($s | split(",") | index($x))) and (.FixedVersion // "") != "")] | length' \
-              "cve-results/$NAME.json")
-            if [ "$blocking" -gt 0 ]; then
-              echo "::error::$NAME has $blocking fixable $FAIL_ON CVEs"
-              exit 1
-            fi
-          fi
+      - name: Check for new CVEs against Linear
+        # CVE_FAIL_SEVERITY / CVE_FAIL_MODE: in mode new only fixable CVEs that the component's open
+        # Linear issue does not list yet break the build; what Linear already tracks is known work
+        if: ${{ inputs.cve_fail_severity != '' }}
+        env:
+          APP: ${{ inputs.app }}
+          SEVERITIES: ${{ inputs.cve_fail_severity }}
+          MODE: ${{ inputs.cve_fail_mode || 'new' }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: |
+          .flow-tools/scripts/flow/cve-gate.sh "$APP" "$NAME" "cve-results/$NAME.json" "$SEVERITIES" "$MODE" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the scan result
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -709,6 +732,30 @@ jobs:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
       SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
 
+  linear-check:
+    name: Linear check
+    needs: [plan]
+    # Pull requests only, when the app sets LINEAR_MAX_OPEN: counts the app's open security issues in
+    # Linear and blocks the merge above the limits, unless the pull request names one of them (a fix).
+    # Never on the baseline branch: its runs are what close those issues.
+    if: ${{ github.event_name == 'pull_request' && inputs.linear_max_open != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the shared flow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: knadendla/demo-todo-items
+          ref: ${{ inputs.tools_ref }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Count the open security issues in Linear
+        env:
+          APP: ${{ inputs.app }}
+          LIMITS: ${{ inputs.linear_max_open }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          PR_TEXT: ${{ github.event.pull_request.title }} ${{ github.head_ref }}
+        run: .flow-tools/scripts/flow/linear-gate.sh "$APP" "$LIMITS" | tee -a "$GITHUB_STEP_SUMMARY"
+
   release:
     name: Promote and release
     needs: [plan, build, scan-images, tag, launch, test]
@@ -768,7 +815,7 @@ jobs:
 
   ready-to-merge:
     name: Ready to merge
-    needs: [plan, unit-tests, build, scan-images, launch, test]
+    needs: [plan, unit-tests, build, scan-images, linear-check, launch, test]
     # Pull requests only. Decides what happens after the test:
     #   pass - tests met MIN_PASS_RATE: merged automatically (Merge job)
     #   hold - tests below the bar, simulated (Torque not connected) or no results: waits for a
@@ -797,6 +844,7 @@ jobs:
       UNIT: ${{ needs.unit-tests.result }}
       BUILD: ${{ needs.build.result }}
       SCAN: ${{ needs.scan-images.result }}
+      LINEAR_CHECK: ${{ needs.linear-check.result }}
       ENV_RESULT: launch ${{ needs.launch.result }}, test ${{ needs.test.result }}
       TORQUE_SPACE: ${{ inputs.torque_space }}
       AUTO_MERGE: >-
@@ -814,7 +862,8 @@ jobs:
           blockers=() holds=()
           [ "$UNIT" = "failure" ] && blockers+=("unit tests failed")
           [ "$BUILD" = "failure" ] && blockers+=("image build failed")
-          [ "$SCAN" = "failure" ] && blockers+=("CVE scan found blocking vulnerabilities")
+          [ "$SCAN" = "failure" ] && blockers+=("CVE scan found new blocking vulnerabilities (see the CVE scan jobs)")
+          [ "$LINEAR_CHECK" = "failure" ] && blockers+=("Linear check: too many open security issues for this app (see the Linear check job)")
           branch=gates/env-tests-branch/gate.json
           app_url=""
           if [ ! -f "$branch" ]; then
@@ -861,7 +910,7 @@ jobs:
               cat gates/env-tests-branch/versions.md
               echo ""
             fi
-            echo "Unit tests: \`$UNIT\` · Build: \`$BUILD\` · CVE scan: \`$SCAN\` (reports in the \`cve-<component>\` artifacts)"
+            echo "Unit tests: \`$UNIT\` · Build: \`$BUILD\` · CVE scan: \`$SCAN\` · Linear check: \`$LINEAR_CHECK\` (reports in the \`cve-<component>\` artifacts)"
             if [ ${#blockers[@]} -gt 0 ]; then
               echo ""
               echo "**Blocking:**"
@@ -964,6 +1013,7 @@ jobs:
         unit-tests,
         build,
         scan-images,
+        linear-check,
         cve-to-linear,
         alerts-to-linear,
         tag,
@@ -1001,6 +1051,7 @@ jobs:
             row "2. Unit tests" unit-tests "per changed component"
             row "3. Build and store" build "images pushed to GHCR"
             row "4. CVE scan" scan-images "one job per component, reports in \`cve-<component>\` artifacts"
+            row "4b. Linear check" linear-check "pull requests: open security issues within the app's limits"
             row "5. Version the images" tag "${VERSION:-no new images}"
             row "6. Launch" launch "$mode"
             row "7. Test" test "verification suite, merge bar ${MIN_PASS_RATE:-90}%"
