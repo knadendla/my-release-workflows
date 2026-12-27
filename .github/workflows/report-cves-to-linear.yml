@@ -48,6 +48,10 @@ on:
         description: Branch or SHA of demo-todo-items to run the scripts from
         type: string
         default: main
+      apply:
+        description: Change Linear; false only shows what would change (pull requests)
+        type: boolean
+        default: true
     secrets:
       LINEAR_API_KEY:
         required: false
@@ -114,7 +118,7 @@ jobs:
         run: |
           tools/scripts/cve-scan.sh --only "$REPO" --force | tee scan.log
           echo "### Baseline rescan: $(tail -1 scan.log)" >> "$GITHUB_STEP_SUMMARY"
-      - name: Create, update or close the Linear issues
+      - name: Create, update or close the Linear issues (or preview it)
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           LINEAR_TEAM: ${{ inputs.linear_team }}
@@ -122,12 +126,18 @@ jobs:
           GH_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN || github.token }}
           REPO: ${{ inputs.repo }}
           ALERTS: ${{ inputs.github_alerts }}
+          APPLY: ${{ inputs.apply }}
         run: |
           if [ -z "$LINEAR_API_KEY" ]; then
             echo "::warning::LINEAR_API_KEY secret not set in this repository; Linear not updated"
             exit 0
           fi
-          args=(--reports reports --apply)
+          args=(--reports reports)
+          if [ "$APPLY" = "true" ]; then
+            args+=(--apply)
+          else
+            echo "### Preview: what this change would do in Linear (nothing is changed)" >> "$GITHUB_STEP_SUMMARY"
+          fi
           [ "$ALERTS" = "true" ] && args+=(--github-alerts "$REPO")
           python3 tools/scripts/linear-sync.py "${args[@]}" | tee sync.log
           { echo '```'; grep -v '^link' sync.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
