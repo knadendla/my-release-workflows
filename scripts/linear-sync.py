@@ -92,7 +92,39 @@ def issue_view(n: dict) -> dict:
             "canceled": n["state"]["type"] == "canceled",  # deliberately not fixed: never reopened
             "closed_by_sync": CLOSED_BY_SYNC in lbls,
             "hash": content_hash(n["title"], [l for l in lbls if l != CLOSED_BY_SYNC], n["description"] or ""),
-            "relations": [(r["type"], r["relatedIssue"]["identifier"]) for r in n["relations"]["nodes"]]}
+            "relations": [(r["type"], r["relatedIssue"]["identifier"]) for r in n["relations"]["nodes"]],
+            "description": n["description"] or ""}
+
+
+ID = re.compile(r"CVE-\d{4}-\d+|GHSA(?:-[0-9a-z]{4}){3}")
+# the line that lists every ID of an issue (container: all fixable CVE IDs; Dependabot: all advisories)
+ID_LIST = re.compile(r"^\*\*All (?:fixable CVE IDs in this image|advisories) \(\d+\):\*\*(.*)$", re.M)
+
+
+def tracked_ids(text: str) -> set[str] | None:
+    """Every CVE/GHSA id an issue description lists, or None for one written before it listed all."""
+    m = ID_LIST.search(text or "")
+    return set(ID.findall(m.group(1))) if m else None
+
+
+def changes_note(old_text: str, new_text: str, headline: str) -> str | None:
+    """A comment recording which ids are new, fixed and still open between two descriptions."""
+    old, new = tracked_ids(old_text), tracked_ids(new_text) or set()
+    image = re.search(r"\*\*Image scanned:\*\* `([^`]+)`", new_text or "")
+    where = f" of `{image.group(1)}`" if image else ""
+    if old is None:
+        return (f"{headline}{where}: now tracking every id on this issue ({len(new)}). From here on each scan "
+                f"records which are new and which are fixed.") if new else None
+    added, fixed, still = sorted(new - old), sorted(old - new), sorted(new & old)
+    if not added and not fixed:
+        return None
+    lines = [f"{headline}{where}:"]
+    if added:
+        lines.append(f"- **New** ({len(added)}): {', '.join(added)}")
+    if fixed:
+        lines.append(f"- **Fixed** ({len(fixed)}): {', '.join(fixed)}")
+    lines.append(f"- **Still open** ({len(still)})" + (f": {', '.join(still)}" if 0 < len(still) <= 30 else ""))
+    return "\n".join(lines)
 
 
 def load_reports(folder: pathlib.Path) -> list[dict]:
@@ -245,6 +277,8 @@ def main() -> None:
     actions = plan(stories, scanned, issues)
     for kind, s, issue in actions:
         print(f"{dry}{kind:8} {s['id']:36} {issue['key'] if issue else ''}")
+        if kind == "update" and (note := changes_note(issue["description"], description(s), "Security scan")):
+            print("         " + note.replace("\n", "\n         "))
     if args.apply:
         for kind, s, issue in actions:
             if kind == "create":
@@ -259,6 +293,8 @@ def main() -> None:
                                    "done": False, "closed_by_sync": False, "hash": wanted_hash(s), "relations": []})
             elif kind == "update":
                 keep = [l for l in issue["labels"] if l == CLOSED_BY_SYNC and issue["done"]]
+                if note := changes_note(issue["description"], description(s), "Security scan"):
+                    comment(issue, note)
                 update(issue, {"title": title(s), "description": description(s),
                                "labelIds": [label_id(l) for l in labels(s) + keep],
                                "priority": PRIORITY.get(s["severity"], 0)})
@@ -275,7 +311,9 @@ def main() -> None:
                 update(issue, {"stateId": first_state["unstarted"],
                                "labelIds": [label_id(l) for l in labels(s)]})
             elif kind == "close":
-                comment(issue, "CVE scan: the rescanned image has no fixable CVEs left; closing.")
+                fixed = sorted(tracked_ids(issue["description"]) or set(ID.findall(issue["description"])))
+                comment(issue, "Security scan: none of these findings are left; closing."
+                        + (f"\n- **Fixed** ({len(fixed)}): {', '.join(fixed)}" if fixed else ""))
                 update(issue, {"stateId": first_state["completed"],
                                "labelIds": [label_id(l) for l in issue["labels"] + [CLOSED_BY_SYNC]]})
 

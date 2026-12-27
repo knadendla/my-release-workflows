@@ -14,28 +14,27 @@ last step differs: the baseline branch releases, a pull request merges.
 flowchart LR
   plan[Plan] --> unit[Unit tests<br/>per component] --> build[Build and store<br/>per component] --> scan[CVE scan + CVE gate<br/>per component]
   scan --> version[Version the images] --> linear[Report to Linear<br/>per component + GitHub alerts]
-  linear --> launch[Launch<br/>Torque] --> test[Test<br/>verification suite] --> check[Linear check]
-  check -->|demo-baseline-v1| release[Promote and release]
-  check -->|pull request| ready{Ready to merge}
+  linear --> launch[Launch<br/>Torque] --> gates[Gates<br/>one job per gate]
+  gates -->|demo-baseline-v1| release[Promote and release]
+  gates -->|pull request| ready{Ready to merge}
   ready -->|pass| merge[Merge]
   ready -->|hold| approval[Approval<br/>merge-approval] -->|approved| merge
   ready -->|fail| blocked[Blocked]
   merge -.->|starts the baseline run| plan
 ```
 
-| # | Job | What happens | Baseline branch | Pull request |
-| --- | --- | --- | --- | --- |
-| 1 | Plan | which components changed (all with `rebuild_all`, or with no baseline image yet); the version | ✅ | ✅ |
-| 2 | Unit tests (`<component>`) | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow | ✅ | ✅ |
-| 3 | Build and store (`<component>`) | image pushed to GHCR (docker build, or the app's build script) | ✅ | ✅ |
-| 4 | CVE scan (`<component>`) | Trivy report (`cve-<component>`, named after the version) and the **CVE gate** | ✅ | ✅ |
-| 5 | Version the images | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests | ✅ | ✅ |
-| 6 | Report to Linear (`<component>`, GitHub alerts) | each component's scan to its own Linear issue, with the version | updates Linear | preview only |
-| 7 | Launch (`branch`) | Torque environment from this branch, latest version of every component | ✅ | ✅ |
-| 8 | Test (`branch`) | verification suite against the environment URL, scored against `MIN_PASS_RATE` | ✅ | ✅ |
-| 9 | Linear check | open security issues in Linear within the app's limits | warns | blocks |
-| 10 | Promote and release / Ready to merge | images become `:baseline` + GitHub Release / the merge decision below | release | merge |
-| | Flow summary | one table on the run page with every stage and its result | ✅ | ✅ |
+| #   | Job                                             | What happens                                                                                      | Baseline branch | Pull request |
+| --- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------- | --------------- | ------------ |
+| 1   | Plan                                            | which components changed (all with `rebuild_all`, or with no baseline image yet); the version     | ✅              | ✅           |
+| 2   | Unit tests (`<component>`)                      | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow                               | ✅              | ✅           |
+| 3   | Build and store (`<component>`)                 | image pushed to GHCR (docker build, or the app's build script)                                    | ✅              | ✅           |
+| 4   | CVE scan (`<component>`)                        | Trivy report (`cve-<component>`, named after the version) and the **CVE gate**                    | ✅              | ✅           |
+| 5   | Version the images                              | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests                        | ✅              | ✅           |
+| 6   | Report to Linear (`<component>`, GitHub alerts) | each component's scan to its own Linear issue, with the version                                   | updates Linear  | preview only |
+| 7   | Launch (`branch`)                               | Torque environment from this branch, latest version of every component                            | ✅              | ✅           |
+| 8   | Gates (`Gate: <name>`)                          | one job per gate in the app's `.github/flow/gates.yml`: tests, open issues, any check (see Gates) | ✅              | ✅           |
+| 9   | Promote and release / Ready to merge            | images become `:baseline` + GitHub Release / the merge decision below                             | release         | merge        |
+|     | Flow summary                                    | one table on the run page with every stage and its result                                         | ✅              | ✅           |
 
 On a pull request Report to Linear only shows what would change: an unmerged change must not
 rewrite or close the baseline's issues. When the CVE gate breaks the build there is no version, and
@@ -52,11 +51,11 @@ records a simulated pass; everything else runs for real.
 
 Ready to merge decides, after the test:
 
-| Decision | When | Then |
-| --- | --- | --- |
-| ✅ pass | the environment tests met `MIN_PASS_RATE` | **merged automatically** |
-| ⏸ hold | tests below the bar, simulated (Torque not connected), or no results | **waits for approval** on the `merge-approval` environment; approved: merged; rejected: not merged |
-| ❌ fail | unit tests, build or CVE gate failed, or the Linear check is over its limits | not merged; approval cannot override it |
+| Decision | When                                                                             | Then                                                                                               |
+| -------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| ✅ pass  | the environment tests met `MIN_PASS_RATE`                                        | **merged automatically**                                                                           |
+| ⏸ hold   | tests below the bar, simulated (Torque not connected), or no results             | **waits for approval** on the `merge-approval` environment; approved: merged; rejected: not merged |
+| ❌ fail  | unit tests, build or CVE gate failed, or the open-issues gate is over its limits | not merged; approval cannot override it                                                            |
 
 The pull request gets one comment, updated on every push, with the decision, the environment URL,
 the versions deployed, the test results and what blocks it; and the `ready-to-merge` label when it
@@ -68,9 +67,51 @@ run itself (with `base_ref`, so it rebuilds what the pull request changed). GitH
 the job token merge changes to workflow files: such pull requests get a comment and are merged by
 hand. `AUTO_MERGE=false` turns automatic merging off (the label and comment still come).
 
-## Security gates
+## Gates
 
-**CVE gate** (`scripts/flow/cve-gate.sh`, in each CVE scan job), when the app sets
+A gate is a check that can stop a change. Each app lists its gates in **`.github/flow/gates.yml`**;
+every gate after Launch runs as its own job, **Gate: <name>**, and the run summary and the pull
+request comment show every gate with its result. Unit tests always run first and always block.
+
+```yaml
+gates:
+  - name: New CVEs
+    kind: new-cves # in each CVE scan job
+    severity: CRITICAL,HIGH
+    mode: new # new = only CVEs Linear does not track yet; any = every fixable CVE
+    on_fail: block
+  - name: UI tests
+    kind: verification-suite
+    types: ui # ui, api or both
+    min_pass_rate: 90
+    on_fail: hold
+```
+
+`on_fail`: **block** — the pull request cannot merge and the baseline branch is not released;
+**hold** — the pull request waits for approval on `merge-approval`; **warn** — only reported.
+`enabled: false` switches a gate off; `full_scope_only: true` runs it only on manual runs with
+`test_scope: all`.
+
+| Kind                   | Checks                                                                                                                          | Settings                                       | Default on_fail |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- | --------------- |
+| `new-cves`             | each image: fixable CVEs the component's Linear issue does not list yet                                                         | `severity`, `mode` (new, any)                  | block           |
+| `new-dependency-vulns` | dependencies the change adds that have known vulnerabilities (GitHub dependency review against the base)                        | `severity` (critical, high, moderate, low)     | block           |
+| `verification-suite`   | the shared verification suite against the environment                                                                           | `types`, `min_pass_rate`                       | hold            |
+| `linear`               | open security issues in Linear for the app; a pull request naming one of them (a fix) passes; only warns on the baseline branch | `max_open` (`critical=0,high=5` or `total=10`) | block           |
+| `command`              | any command in the app repo, given `APP_URL`, `VARIANT`, `IMAGE_REPOSITORY`, `TAGS`                                             | `run`                                          | hold            |
+
+**No new issues while old ones are fixed:** `new-cves` and `new-dependency-vulns` stop anything
+new, on pull requests and on the baseline branch, while what Linear already tracks is worked off.
+Everything found is recorded in Linear (Report to Linear), and every scan that changes an issue's
+findings adds a comment listing the CVEs that are **new**, **fixed** and **still open**, so each
+issue keeps the history of its CVEs until the scan finds none left and closes it.
+
+An app without a gates file gets gates from its older settings (`MIN_PASS_RATE`,
+`CVE_FAIL_SEVERITY`/`CVE_FAIL_MODE`, `LINEAR_MAX_OPEN`, `EXTRA_TESTS_COMMAND`).
+
+The security gates in detail:
+
+**New-CVE gate** (`scripts/flow/cve-gate.sh`, in each CVE scan job), when the app sets
 `CVE_FAIL_SEVERITY`, e.g. `CRITICAL,HIGH`:
 
 - `CVE_FAIL_MODE=new` (default): a fixable CVE at those severities breaks the build only when the
@@ -81,7 +122,7 @@ hand. `AUTO_MERGE=false` turns automatic merging off (the label and comment stil
 On a pull request the PR is blocked and the comment lists the new CVE ids. On the baseline branch
 the release stops and the findings go to Linear at once, so the next run knows them.
 
-**Linear check** (`scripts/flow/linear-gate.sh`, after Test), when the app sets
+**Open-issues gate** (`scripts/flow/linear-gate.sh`, job _Gate: open security issues_, after Test), when the app sets
 `LINEAR_MAX_OPEN`, e.g. `critical=0,high=3` (or `total=10`): counts the app's open security issues
 in Linear (label `cve-scan`: CVE-, DEP-, CODE-, SECRET- issues) by severity and blocks the merge
 above the limits, unless the pull request names one of those issues in its title or branch
@@ -92,13 +133,13 @@ Both read Linear with the app's `LINEAR_API_KEY` secret.
 
 ## What an app repo has
 
-| File | Purpose |
-| --- | --- |
-| `.github/workflows/end-to-end-app-flow.yaml` | triggers, manual-run options, the app's settings, `uses: knadendla/demo-todo-items/.github/workflows/app-flow.yml@<sha>` |
-| `.github/scripts/components.txt` | `<name> <source paths> <image> <blueprint input or ->` per component |
-| `.github/scripts/unit-tests.sh` | `unit-tests.sh <component>`: the component's unit tests |
-| `blueprints/<app>.yaml` (+ the files it loads) | the Torque blueprint |
-| `.github/workflows/security-to-linear.yaml` | the daily rescan of the `:baseline` images and GitHub alerts to Linear |
+| File                                           | Purpose                                                                                                                  |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `.github/workflows/end-to-end-app-flow.yaml`   | triggers, manual-run options, the app's settings, `uses: knadendla/demo-todo-items/.github/workflows/app-flow.yml@<sha>` |
+| `.github/scripts/components.txt`               | `<name> <source paths> <image> <blueprint input or ->` per component                                                     |
+| `.github/scripts/unit-tests.sh`                | `unit-tests.sh <component>`: the component's unit tests                                                                  |
+| `blueprints/<app>.yaml` (+ the files it loads) | the Torque blueprint                                                                                                     |
+| `.github/workflows/security-to-linear.yaml`    | the daily rescan of the `:baseline` images and GitHub alerts to Linear                                                   |
 
 App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_template`,
 `tag_style`, `shared_paths`, `shared_tag_from`, `shared_tag_input`, `build_context`,
@@ -107,20 +148,20 @@ App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_
 
 ## Settings in each app repo
 
-| Kind | Name | Purpose |
-| --- | --- | --- |
-| Secret | `TORQUE_TOKEN` | Torque API token |
-| Secret | `LINEAR_API_KEY` | Linear reports, the CVE gate and the Linear check |
-| Secret | `SECURITY_ALERTS_TOKEN` | optional: reads Dependabot and secret scanning alerts |
-| Variable | `TORQUE_SPACE`, `TORQUE_AGENT` | Torque space and Kubernetes agent; unset = placeholder launch and test |
-| Variable | `TORQUE_HOSTNAME`, `TORQUE_REPOSITORY` | optional Torque host and repository name |
-| Variable | `MIN_PASS_RATE` | % of environment tests that must pass (default 90) |
-| Variable | `CVE_FAIL_SEVERITY`, `CVE_FAIL_MODE` | CVE gate (off when the severity is unset; mode `new` by default) |
-| Variable | `LINEAR_MAX_OPEN` | Linear check limits (off when unset) |
-| Variable | `AUTO_MERGE` | `false` stops automatic merging |
-| Variable | `KEEP_ENVIRONMENTS` | `false` ends environments right after the tests (default: they last `duration` minutes) |
-| Variable | `READY_TO_MERGE_LABEL`, `ENV_TESTS_REPOSITORY`, `ENV_TESTS_REF` | optional label name and test suite location |
-| Environment | `merge-approval` | its required reviewers approve held pull requests |
+| Kind        | Name                                                            | Purpose                                                                                 |
+| ----------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Secret      | `TORQUE_TOKEN`                                                  | Torque API token                                                                        |
+| Secret      | `LINEAR_API_KEY`                                                | Linear reports, the CVE gate and the open-issues gate                                   |
+| Secret      | `SECURITY_ALERTS_TOKEN`                                         | optional: reads Dependabot and secret scanning alerts                                   |
+| Variable    | `TORQUE_SPACE`, `TORQUE_AGENT`                                  | Torque space and Kubernetes agent; unset = placeholder launch and test                  |
+| Variable    | `TORQUE_HOSTNAME`, `TORQUE_REPOSITORY`                          | optional Torque host and repository name                                                |
+| Variable    | `MIN_PASS_RATE`                                                 | % of environment tests that must pass (default 90)                                      |
+| Variable    | `CVE_FAIL_SEVERITY`, `CVE_FAIL_MODE`                            | CVE gate (off when the severity is unset; mode `new` by default)                        |
+| Variable    | `LINEAR_MAX_OPEN`                                               | open-issues gate limits (off when unset)                                                |
+| Variable    | `AUTO_MERGE`                                                    | `false` stops automatic merging                                                         |
+| Variable    | `KEEP_ENVIRONMENTS`                                             | `false` ends environments right after the tests (default: they last `duration` minutes) |
+| Variable    | `READY_TO_MERGE_LABEL`, `ENV_TESTS_REPOSITORY`, `ENV_TESTS_REF` | optional label name and test suite location                                             |
+| Environment | `merge-approval`                                                | its required reviewers approve held pull requests                                       |
 
 ## Changing the flow
 
