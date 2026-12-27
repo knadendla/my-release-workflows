@@ -192,7 +192,7 @@ env:
 
 jobs:
   plan:
-    name: Plan
+    name: 1. Plan
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -288,7 +288,7 @@ jobs:
           .flow-tools/scripts/flow/plan-builds.sh "$COMPONENTS_FILE" | tee -a "$GITHUB_STEP_SUMMARY"
 
   unit-tests:
-    name: Unit tests (${{ matrix.name }})
+    name: 2. Unit tests (${{ matrix.name }})
     needs: plan
     if: ${{ needs.plan.outputs.matrix != '[]' }}
     runs-on: ubuntu-latest
@@ -314,7 +314,7 @@ jobs:
         run: ./"$SCRIPT" "$COMPONENT"
 
   build:
-    name: Build and store (${{ matrix.name }})
+    name: 3. Build and store (${{ matrix.name }})
     needs: [plan, unit-tests]
     if: ${{ needs.plan.outputs.matrix != '[]' && needs.unit-tests.result == 'success' }}
     runs-on: ubuntu-latest
@@ -371,7 +371,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
   scan-images:
-    name: CVE scan (${{ matrix.name }})
+    name: 4. CVE scan (${{ matrix.name }})
     needs: [plan, build]
     if: ${{ needs.plan.outputs.matrix != '[]' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
@@ -452,7 +452,7 @@ jobs:
           retention-days: 30
 
   tag:
-    name: Version the images
+    name: 5. Version the images
     needs: [plan, build, scan-images]
     if: >-
       ${{ always() && needs.plan.result == 'success' && needs.build.result == 'success'
@@ -495,7 +495,7 @@ jobs:
           done
 
   cve-to-linear:
-    name: Report to Linear (${{ matrix.name }})
+    name: 6. Report to Linear (${{ matrix.name }})
     needs: [plan, scan-images, tag]
     # Right after Version, so each component's Linear issue records the versioned image. On the
     # baseline branch it creates, updates or closes the issue; on a pull request it only previews
@@ -522,7 +522,7 @@ jobs:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
 
   alerts-to-linear:
-    name: Report to Linear (GitHub alerts)
+    name: 6. Report to Linear (GitHub alerts)
     needs: [plan, scan-images, tag]
     # The repo's Dependabot, code scanning (CodeQL) and secret scanning alerts; changes Linear on the
     # baseline branch, previews on pull requests.
@@ -543,7 +543,7 @@ jobs:
       SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
 
   launch:
-    name: Launch (${{ matrix.variant }})
+    name: 7. Launch (${{ matrix.variant }})
     needs: [plan, build, tag, cve-to-linear, alerts-to-linear]
     # Deploys the blueprint with Torque and hands the URL to the test job. Until Torque is connected
     # (TORQUE_SPACE unset) it is a placeholder that prints what it would launch.
@@ -646,7 +646,7 @@ jobs:
           retention-days: 14
 
   gates:
-    name: "Gate: ${{ matrix.name }}"
+    name: "8. Gate: ${{ matrix.name }}"
     needs: [plan, launch]
     # One job per gate in the app's gates file (see scripts/flow/gates.py for the kinds), each against
     # the launched environment. A failed block or hold gate fails its job; a warn gate only reports.
@@ -728,7 +728,7 @@ jobs:
           retention-days: 14
 
   end-environment:
-    name: End environment (${{ matrix.variant }})
+    name: 10. End environment (${{ matrix.variant }})
     needs: [plan, launch, gates]
     # Environments stay up for their duration so the URL can be tested by hand; Torque ends them.
     # Set KEEP_ENVIRONMENTS=false, or untick keep_environment on a manual run, to end them after the gates.
@@ -758,7 +758,7 @@ jobs:
           environment_id: ${{ env.ENV_ID }}
 
   release:
-    name: Promote and release
+    name: "9. Finish: release"
     needs: [plan, build, scan-images, tag, cve-to-linear, alerts-to-linear, launch, gates]
     # demo-baseline-v1 only, after the components were reported to Linear and every block or hold
     # gate passed (tests are simulated while Torque is not connected; warn gates never stop it).
@@ -817,7 +817,7 @@ jobs:
           echo "### Released $VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   ready-to-merge:
-    name: Ready to merge
+    name: "9. Finish: ready to merge"
     needs: [plan, unit-tests, build, scan-images, launch, gates]
     # Pull requests only. Decides from the gates:
     #   pass - every gate passed: merged automatically (Merge job)
@@ -825,7 +825,7 @@ jobs:
     #          for a reviewer on the merge-approval environment (Approval job), then merged
     #   fail - unit tests, build, or a block gate failed (new CVEs, ...): not merged, no approval
     #          can override it
-    # Runs whatever happened before it, so a required "Ready to merge" check is never skipped.
+    # Runs whatever happened before it, so a required "9. Finish: ready to merge" check is never skipped.
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
@@ -967,7 +967,7 @@ jobs:
           [ "$decision" != fail ]
 
   approval:
-    name: Approval
+    name: "9. Finish: approval"
     needs: [ready-to-merge]
     # The hold: a reviewer of the merge-approval environment tries the URL and approves or rejects.
     if: ${{ always() && needs.ready-to-merge.outputs.decision == 'hold' }}
@@ -990,7 +990,7 @@ jobs:
           echo "### Approved for merge" >> "$GITHUB_STEP_SUMMARY"
 
   merge:
-    name: Merge
+    name: "9. Finish: merge"
     needs: [ready-to-merge, approval]
     # Merges once the tests met the bar or a reviewer approved, only into the baseline branch,
     # only from this repository, and only the commit that was tested. A merge made with the job
@@ -1041,7 +1041,7 @@ jobs:
             "Merged by the end-to-end flow; the $BASELINE_BRANCH run that versions, tests and releases it has started."
 
   summary:
-    name: Flow summary
+    name: 10. Flow summary
     needs:
       [
         plan,
@@ -1094,18 +1094,19 @@ jobs:
             echo "| Stage | Result | Notes |"
             echo "| --- | --- | --- |"
             row "1. Plan" plan "which components changed; the version; the gates"
-            row "2. Unit tests" unit-tests "per changed component"
-            row "3. Build and store" build "images pushed to GHCR"
-            row "4. CVE scan" scan-images "per component, with the new-CVE gate"
+            row "2. Unit tests" unit-tests "one line per changed component"
+            row "3. Build and store" build "one line per changed component, pushed to GHCR"
+            row "4. CVE scan" scan-images "one line per component, with the new-CVE gate"
             row "5. Version the images" tag "${VERSION:-no new images}"
-            row "6. Report to Linear" cve-to-linear "per component; a preview on pull requests"
+            row "6. Report to Linear" cve-to-linear "one line per component; a preview on pull requests"
             row "6. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
             row "7. Launch" launch "$mode"
-            row "8. Gates" gates "one job per gate, table below"
-            row "9. Finish: release" release "demo-baseline-v1: images become \`:baseline\`, GitHub Release ${VERSION:-}"
+            row "8. Gates" gates "one line per gate, table below"
+            row "9. Finish: release" release "demo-baseline-v1: images become \`:baseline\`, GitHub Release"
             row "9. Finish: ready to merge" ready-to-merge "pull request: pass, hold for approval, or fail"
             row "9. Finish: approval" approval "pull request, only when held"
             row "9. Finish: merge" merge "pull request; starts the baseline run, which releases it"
+            row "10. End environment" end-environment "when KEEP_ENVIRONMENTS=false"
             echo ""
             echo "### Gates"
             echo ""
