@@ -110,11 +110,13 @@ def dependabot_stories(repo: str, alerts: list[dict]) -> list[dict]:
             if adv not in p["advisories"]:
                 p["advisories"].append(adv)
             p["alerts"].append(a["number"])
+        # every CVE (or GHSA) ID, so Linear search finds this issue by any of them
+        advisories = sorted({adv for p in pkgs.values() for adv in p["advisories"]})
         rows = sorted(pkgs.values(), key=lambda p: (SEVERITY_RANK.get(p["severity"], 9), p["package"]))
         sev = highest(p["severity"] for p in rows)
         no_fix = [p["package"] for p in rows if not p["upgrade_to"]]
         table = "\n".join(
-            f"| {p['severity']} | `{p['package']}` | {p['upgrade_to'] or 'no fix yet'} | {len(p['advisories'])} | "
+            f"| {p['severity']} | `{p['package']}` | {p['upgrade_to'] or 'no fix yet'} | {', '.join(sorted(p['advisories']))} | "
             + ", ".join(f"[#{n}](https://github.com/knadendla/{repo}/security/dependabot/{n})" for n in sorted(p["alerts"])[:5])
             + (" ..." if len(p["alerts"]) > 5 else "") + " |"
             for p in rows[:MAX_ROWS])
@@ -134,6 +136,8 @@ Do not change behaviour.
 | Severity | Package | Upgrade to at least | Advisories | Alerts |
 | --- | --- | --- | --- | --- |
 {table}{more}
+
+**All advisories ({len(advisories)}):** {', '.join(advisories)}
 
 ## Code to change
 
