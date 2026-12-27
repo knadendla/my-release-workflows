@@ -11,8 +11,9 @@ name: Report security findings to Linear
 #   - Baseline rescan (scan_baseline: true): Trivy rescans the repo's :baseline images listed in
 #     scripts/cve-images.txt, so new CVEs in unchanged images are found too.
 #
-# Called from torque-ephemeral when a push to demo-baseline-v1 builds new baseline images
-# (that run's scan and the alerts), and from security-to-linear every morning
+# Called from the shared end-to-end flow (app-flow.yml) when a run on demo-baseline-v1 has passed its
+# test: once per component (artifact cve-<component>, github_alerts: false) and once for the GitHub
+# alerts (artifact: ''); and from each app's security-to-linear every morning
 # (artifact: '', scan_baseline: true: a fresh scan of the baseline images and the alerts). The caller must grant
 #   permissions: { contents: read, security-events: read }
 # and pass secrets LINEAR_API_KEY (without it nothing is sent to Linear) and, optionally,

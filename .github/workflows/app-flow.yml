@@ -992,11 +992,25 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       WORKFLOW_REF: ${{ github.workflow_ref }}
     steps:
+      - name: Check that the flow may merge it
+        id: allowed
+        run: |
+          # the job token may not merge changes to workflow files: those are merged by hand
+          if gh pr view "$PR" --repo "$REPO" --json files -q '.files[].path' | grep -q '^\.github/workflows/'; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::#$PR changes workflow files; GitHub only lets a person merge it"
+            gh pr comment "$PR" --repo "$REPO" --body \
+              "Ready to merge, but it changes workflow files, which the flow is not allowed to merge: please merge it by hand."
+          else
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Merge the pull request
+        if: ${{ steps.allowed.outputs.allowed == 'true' }}
         run: |
           gh pr merge "$PR" --repo "$REPO" --merge --match-head-commit "$SHA"
           echo "### Merged #$PR (\`${SHA:0:7}\`) into $BASELINE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
       - name: Start the baseline run
+        if: ${{ steps.allowed.outputs.allowed == 'true' }}
         run: |
           workflow=${WORKFLOW_REF%@*}
           workflow=${workflow##*/}
