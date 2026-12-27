@@ -7,34 +7,55 @@ commit of this repo; the scripts it runs are in `scripts/flow/`.
 
 ## Stages
 
-Pushes to the baseline branch and pull requests run the same stages in the same order; only the
-last step differs: the baseline branch releases, a pull request merges.
+Pushes to the baseline branch and pull requests run the same numbered stages, left to right. Inside
+a stage every component or gate is its own job, so they run side by side as parallel lines. The
+last stage, **9. Finish**, releases on the baseline branch and merges a pull request; a merge starts
+the baseline run, so every merged change ends in a release.
 
 ```mermaid
 flowchart LR
-  plan[Plan] --> unit[Unit tests<br/>per component] --> build[Build and store<br/>per component] --> scan[CVE scan + CVE gate<br/>per component]
-  scan --> version[Version the images] --> linear[Report to Linear<br/>per component + GitHub alerts]
-  linear --> launch[Launch<br/>Torque] --> gates[Gates<br/>one job per gate]
-  gates -->|demo-baseline-v1| release[Promote and release]
-  gates -->|pull request| ready{Ready to merge}
-  ready -->|pass| merge[Merge]
-  ready -->|hold| approval[Approval<br/>merge-approval] -->|approved| merge
-  ready -->|fail| blocked[Blocked]
-  merge -.->|starts the baseline run| plan
+  p[1. Plan]
+  subgraph s2[2. Unit tests]
+    u1[ui] ~~~ u2[cart] ~~~ u3[...]
+  end
+  subgraph s3[3. Build and store]
+    b1[ui] ~~~ b2[cart] ~~~ b3[...]
+  end
+  subgraph s4[4. CVE scan + new-CVE gate]
+    c1[ui] ~~~ c2[cart] ~~~ c3[...]
+  end
+  v[5. Version the images]
+  subgraph s6[6. Report to Linear]
+    l1[ui] ~~~ l2[cart] ~~~ l3[GitHub alerts]
+  end
+  la[7. Launch]
+  subgraph s8[8. Gates]
+    g1[UI tests] ~~~ g2[API tests] ~~~ g3[New vulnerable dependencies] ~~~ g4[Open security issues]
+  end
+  subgraph s9[9. Finish]
+    r[release<br/>baseline branch]
+    m{ready to merge<br/>pull request} -->|pass| mg[merge]
+    m -->|hold| ap[approval] -->|approved| mg
+    m -->|fail| x[blocked]
+  end
+  p --> s2 --> s3 --> s4 --> v --> s6 --> la --> s8
+  s8 -->|demo-baseline-v1| r
+  s8 -->|pull request| m
+  mg -.->|starts the baseline run, which releases it| p
 ```
 
-| #   | Job                                             | What happens                                                                                      | Baseline branch | Pull request |
-| --- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------- | --------------- | ------------ |
-| 1   | Plan                                            | which components changed (all with `rebuild_all`, or with no baseline image yet); the version     | ✅              | ✅           |
-| 2   | Unit tests (`<component>`)                      | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow                               | ✅              | ✅           |
-| 3   | Build and store (`<component>`)                 | image pushed to GHCR (docker build, or the app's build script)                                    | ✅              | ✅           |
-| 4   | CVE scan (`<component>`)                        | Trivy report (`cve-<component>`, named after the version) and the **CVE gate**                    | ✅              | ✅           |
-| 5   | Version the images                              | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests                        | ✅              | ✅           |
-| 6   | Report to Linear (`<component>`, GitHub alerts) | each component's scan to its own Linear issue, with the version                                   | updates Linear  | preview only |
-| 7   | Launch (`branch`)                               | Torque environment from this branch, latest version of every component                            | ✅              | ✅           |
-| 8   | Gates (`Gate: <name>`)                          | one job per gate in the app's `.github/flow/gates.yml`: tests, open issues, any check (see Gates) | ✅              | ✅           |
-| 9   | Promote and release / Ready to merge            | images become `:baseline` + GitHub Release / the merge decision below                             | release         | merge        |
-|     | Flow summary                                    | one table on the run page with every stage and its result                                         | ✅              | ✅           |
+| Stage               | Jobs (one line each)                                   | What happens                                                                           | Baseline branch | Pull request |
+| ------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------- | --------------- | ------------ |
+| 1. Plan             | 1. Plan                                                | which components changed (all with `rebuild_all`); the version; reads the gates file   | ✅              | ✅           |
+| 2. Unit tests       | 2. Unit tests (`<component>`)                          | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow                    | ✅              | ✅           |
+| 3. Build and store  | 3. Build and store (`<component>`)                     | image pushed to GHCR                                                                   | ✅              | ✅           |
+| 4. CVE scan         | 4. CVE scan (`<component>`)                            | Trivy report, named after the version, and the **new-CVE gate**                        | ✅              | ✅           |
+| 5. Version          | 5. Version the images                                  | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests             | ✅              | ✅           |
+| 6. Report to Linear | 6. Report to Linear (`<component>`, GitHub alerts)     | each component's scan to its Linear issue, with the version                            | updates Linear  | preview only |
+| 7. Launch           | 7. Launch (`branch`)                                   | Torque environment, latest version of every component                                  | ✅              | ✅           |
+| 8. Gates            | 8. Gate: `<name>`                                      | one job per gate in `.github/flow/gates.yml` (see Gates)                               | ✅              | ✅           |
+| 9. Finish           | 9. Finish: release / ready to merge / approval / merge | **release**: images become `:baseline` + GitHub Release; **merge**: the decision below | release         | merge        |
+| 10.                 | 10. End environment, 10. Flow summary                  | ends environments when `KEEP_ENVIRONMENTS=false`; one table of every stage             | ✅              | ✅           |
 
 On a pull request Report to Linear only shows what would change: an unmerged change must not
 rewrite or close the baseline's issues. When the CVE gate breaks the build there is no version, and
@@ -49,7 +70,7 @@ records a simulated pass; everything else runs for real.
 
 ## Merging a pull request
 
-Ready to merge decides, after the test:
+9. Finish: ready to merge decides, after the gates:
 
 | Decision | When                                                                             | Then                                                                                               |
 | -------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
@@ -167,4 +188,4 @@ App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_
 
 Change `app-flow.yml` or `scripts/flow/` here, then move each app's `uses:` line and `tools_ref`
 to the new commit; an app only gets a change when its pin moves. Jobs show in the app as
-`Flow / <stage>`, so a required status check is `Flow / Ready to merge`.
+`Flow / <stage>`, so a required status check is `Flow / 9. Finish: ready to merge`.
