@@ -2,15 +2,15 @@
 
 `.github/workflows/app-flow.yml` is the end-to-end flow every app repo runs
 (retail-store-sample-app, microservices-demo, opentelemetry-demo). Each app keeps a small
-`end-to-end-app-flow.yaml` with its triggers and settings and calls this workflow, pinned to a
-commit of this repo.
+`end-to-end-app-flow.yaml` with its triggers and settings and calls this workflow at `@main`, so
+what is merged to `main` here reaches every app on its next run.
 
 ## Modules
 
 `app-flow.yml` is the master: it only wires the stages together. Each stage is its own reusable
 workflow, and each module runs its scripts from `scripts/flow/`, checked out from the same
-repository and commit as the module itself (`job.workflow_repository`, `job.workflow_sha`), so the
-pin on the app's `uses:` line decides everything that runs.
+repository and commit as the module itself (`job.workflow_repository`, `job.workflow_sha`), so one
+run uses one commit of `main` throughout, even if `main` moves while it runs.
 
 | Stage                    | Module                      | Runs                                     | Scripts                                       |
 | ------------------------ | --------------------------- | ---------------------------------------- | --------------------------------------------- |
@@ -188,7 +188,7 @@ Both read Linear with the app's `LINEAR_API_KEY` secret.
 
 | File                                           | Purpose                                                                                                                  |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `.github/workflows/end-to-end-app-flow.yaml`   | triggers, manual-run options, the app's settings, `uses: knadendla/my-release-workflows/.github/workflows/app-flow.yml@<sha>` (`tools_ref` is no longer needed) |
+| `.github/workflows/end-to-end-app-flow.yaml`   | triggers, manual-run options, the app's settings, `uses: knadendla/my-release-workflows/.github/workflows/app-flow.yml@main` (no `tools_ref`) |
 | `.github/scripts/components.txt`               | `<name> <source paths> <image> <blueprint input or ->` per component                                                     |
 | `.github/scripts/unit-tests.sh`                | `unit-tests.sh <component>`: the component's unit tests                                                                  |
 | `blueprints/<app>.yaml` (+ the files it loads) | the Torque blueprint                                                                                                     |
@@ -218,8 +218,9 @@ App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_
 
 ## Changing the flow
 
-Change a module or `scripts/flow/` here, run `python3 -m unittest discover -s tests`, then move
-each app's `uses:` line to the new commit; an app only gets a change when its pin moves. The
-modules take their scripts from that same commit, so `tools_ref` no longer has to move with it.
+Change a module or `scripts/flow/` here in a pull request and run `python3 -m unittest discover
+-s tests`. The apps call `app-flow.yml@main`, so a change reaches all of them on their next run once
+it is merged to `main`: keep `main` releasable, and keep `app-flow.yml`'s inputs backward compatible
+(add inputs with defaults; do not rename or remove them while an app passes them).
 Jobs show in the app as `Flow / <stage> / <job>`, so the required status check for merging is
 `Flow / 9. Finish: merge / ready to merge`.

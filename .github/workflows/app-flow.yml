@@ -1,7 +1,7 @@
 name: App end-to-end flow
 
 # The master of the end-to-end flow every app repo runs. Each app keeps its own small
-# end-to-end-app-flow.yaml with its triggers and settings and calls this workflow, pinned to a commit.
+# end-to-end-app-flow.yaml with its triggers and settings and calls this workflow at @main.
 #
 # This file only wires the stages together. Each stage is its own reusable workflow (a module), and
 # the modules run the scripts in scripts/flow/, checked out from the same commit as the module:
