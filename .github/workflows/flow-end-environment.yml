@@ -1,0 +1,48 @@
+name: "Flow module: 10. End environment"
+
+# Called by app-flow.yml once per environment variant when environments are not kept: ends the
+# Torque environment the Launch stage started (artifact env-launch-<variant>).
+
+on:
+  workflow_call:
+    inputs:
+      variant:
+        type: string
+        required: true
+      torque_space:
+        type: string
+        required: true
+      torque_hostname:
+        type: string
+        default: ""
+    secrets:
+      TORQUE_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  end:
+    name: end environment
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the launched environment
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: env-launch-${{ inputs.variant }}
+          path: env-launch
+      - name: Read the environment id
+        run: echo "ENV_ID=$(jq -r '.environment_id // empty' env-launch/launch.json)" >> "$GITHUB_ENV"
+      - name: End environment
+        if: ${{ env.ENV_ID != '' }}
+        uses: QualiTorque/torque-end-environment@b14506258395ec40de22df993cf2704965ace52a # v1.0.1
+        with:
+          space: ${{ inputs.torque_space }}
+          torque_token: ${{ secrets.TORQUE_TOKEN }}
+          torque_hostname: ${{ inputs.torque_hostname || 'portal.qtorque.io' }}
+          environment_id: ${{ env.ENV_ID }}

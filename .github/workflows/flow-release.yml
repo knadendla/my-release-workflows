@@ -1,0 +1,74 @@
+name: "Flow module: 9. Finish: release"
+
+# Stage 9 of the end-to-end flow on the baseline branch (called by app-flow.yml after every block
+# or hold gate passed): the images this run built become :baseline and a GitHub Release records
+# the version.
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      scan_result:
+        type: string
+        default: ""
+      unit_tests_script:
+        type: string
+        required: true
+      torque_space:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and its tag
+      packages: write # move the baseline tags
+    env:
+      MATRIX: ${{ inputs.matrix }}
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Promote the images to baseline
+        run: |
+          jq -r '.[] | "\(.ref) \(.baseline_ref)"' <<< "$MATRIX" | while read -r ref baseline; do
+            docker buildx imagetools create --tag "$baseline" "$ref"
+          done
+      - name: Create the release
+        env:
+          SCAN_RESULT: ${{ inputs.scan_result }}
+          TORQUE_SPACE: ${{ inputs.torque_space }}
+          UNIT_TESTS_SCRIPT: ${{ inputs.unit_tests_script }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          .flow-tools/scripts/flow/release-notes.sh > notes.md
+          gh release create "$VERSION" --repo "$REPO" --target "$SHA" --title "$VERSION" --notes-file notes.md
+          echo "### Released $VERSION" >> "$GITHUB_STEP_SUMMARY"

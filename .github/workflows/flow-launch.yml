@@ -1,0 +1,169 @@
+name: "Flow module: 7. Launch"
+
+# Stage 7 of the end-to-end flow (called by app-flow.yml once per environment variant): deploys the
+# blueprint with Torque and hands the URL to the gates as artifact env-launch-<variant>. Until
+# Torque is connected (torque_space empty) it only prints what it would launch.
+
+on:
+  workflow_call:
+    inputs:
+      variant:
+        description: branch (this run's images) or baseline (every component at :baseline)
+        type: string
+        required: true
+      app:
+        type: string
+        required: true
+      blueprint:
+        type: string
+        default: ""
+      env_prefix:
+        type: string
+        required: true
+      components_file:
+        type: string
+        required: true
+      image_repository:
+        type: string
+        required: true
+      build_tag:
+        type: string
+        required: true
+      matrix:
+        type: string
+        default: "[]"
+      version:
+        type: string
+        default: ""
+      component_inputs:
+        type: string
+        default: ""
+      baseline_inputs:
+        type: string
+        default: ""
+      shared_tag_input:
+        type: string
+        default: ""
+      shared_tag:
+        type: string
+        default: baseline
+      torque_space:
+        type: string
+        default: ""
+      torque_agent:
+        type: string
+        default: ""
+      torque_hostname:
+        type: string
+        default: ""
+      torque_repository:
+        type: string
+        default: ""
+      torque_timeout:
+        type: number
+        default: 40
+      duration:
+        type: string
+        default: "120"
+    secrets:
+      TORQUE_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  launch:
+    name: launch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read # the cluster pulls images with this job's short-lived token
+    env:
+      VARIANT: ${{ inputs.variant }}
+      ENV_NAME: ${{ inputs.env_prefix }}-${{ inputs.build_tag }}-${{ inputs.variant }}
+      BLUEPRINT: ${{ inputs.blueprint || inputs.app }}
+      # blueprint inputs: the shared tag (if the app has one), then one input per component
+      BLUEPRINT_INPUTS: >-
+        ${{ inputs.shared_tag_input != '' && format('{0}={1},', inputs.shared_tag_input,
+        inputs.variant == 'baseline' && 'baseline' || inputs.shared_tag) || '' }}${{
+        inputs.variant == 'baseline' && inputs.baseline_inputs || inputs.component_inputs }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: List the versions to deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MATRIX: ${{ inputs.matrix }}
+          VERSION: ${{ inputs.version }}
+          COMPONENTS_FILE: ${{ inputs.components_file }}
+        run: |
+          mkdir -p env-launch
+          .flow-tools/scripts/flow/deploy-versions.sh "$COMPONENTS_FILE" "$VARIANT" | tee env-launch/versions.md
+          { echo "### Versions deployed to the $VARIANT environment"; cat env-launch/versions.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Launch environment (placeholder until Torque is connected)
+        if: ${{ inputs.torque_space == '' }}
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          echo "Would start Torque blueprint $BLUEPRINT from branch $BRANCH"
+          echo "  environment: $ENV_NAME"
+          echo "  inputs:      $BLUEPRINT_INPUTS"
+          jq -n --arg v "$VARIANT" '{variant: $v, url: "not deployed (Torque not connected)",
+            environment_id: "", simulated: true}' > env-launch/launch.json
+          echo "**$VARIANT**: launch simulated; connect Torque to deploy for real" >> "$GITHUB_STEP_SUMMARY"
+      - name: Start environment
+        id: start
+        if: ${{ inputs.torque_space != '' }}
+        uses: QualiTorque/torque-start-environment@95b563407904526a7a2a345eacdf1447e9c7cda1 # v1.0.4
+        with:
+          space: ${{ inputs.torque_space }}
+          torque_token: ${{ secrets.TORQUE_TOKEN }}
+          torque_hostname: ${{ inputs.torque_hostname || 'portal.qtorque.io' }}
+          blueprint_name: ${{ env.BLUEPRINT }}
+          repository_name: ${{ inputs.torque_repository || inputs.app }}
+          branch: ${{ github.head_ref || github.ref_name }}
+          environment_name: ${{ env.ENV_NAME }}
+          duration: ${{ inputs.duration || '120' }}
+          timeout: ${{ inputs.torque_timeout }}
+          inputs: >-
+            agent=${{ inputs.torque_agent }},
+            image_repository=${{ inputs.image_repository }},
+            registry_username=${{ github.actor }},
+            registry_password=${{ github.token }},
+            ${{ env.BLUEPRINT_INPUTS }}
+      - name: Read the store URL from the environment outputs
+        if: ${{ inputs.torque_space != '' }}
+        env:
+          DETAILS: ${{ steps.start.outputs.environment_details }}
+          ENV_ID: ${{ steps.start.outputs.environment_id }}
+        run: |
+          APP_URL=$(jq -r '[.. | objects | select(.name? == "app_url") | .value // empty] | first // empty' <<< "$DETAILS")
+          if [ -z "$APP_URL" ]; then
+            echo "::error::app_url output not found in the environment details"
+            exit 1
+          fi
+          jq -n --arg v "$VARIANT" --arg u "$APP_URL" --arg id "$ENV_ID" \
+            '{variant: $v, url: $u, environment_id: $id, simulated: false}' > env-launch/launch.json
+          echo "### $VARIANT environment: $APP_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Environment ID: \`$ENV_ID\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Hand the environment to the gates
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: env-launch-${{ inputs.variant }}
+          path: env-launch
+          retention-days: 14

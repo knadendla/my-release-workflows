@@ -1,0 +1,189 @@
+name: "Flow module: 9. Finish: merge"
+
+# Stage 9 of the end-to-end flow on pull requests (called by app-flow.yml after the gates):
+#   ready to merge - decides pass / hold / fail from the stages and gates (scripts/flow/ready-to-merge.sh),
+#                    comments on the pull request and sets the ready-to-merge label
+#   approval       - the hold: a reviewer of the merge-approval environment approves or rejects
+#   merge          - merges once it passed or was approved, only into the baseline branch, only
+#                    from this repository, and only the commit that was tested; then starts the
+#                    baseline run (a merge made with the job token starts no push workflows)
+
+on:
+  workflow_call:
+    inputs:
+      baseline_branch:
+        type: string
+        required: true
+      unit_result:
+        type: string
+        required: true
+      build_result:
+        type: string
+        required: true
+      scan_result:
+        type: string
+        required: true
+      launch_result:
+        type: string
+        required: true
+      gates:
+        description: Plan's gates, JSON
+        type: string
+        default: "[]"
+      cve_on_fail:
+        type: string
+        default: ""
+      auto_merge:
+        type: boolean
+        default: true
+      ready_to_merge_label:
+        type: string
+        default: ""
+      duration:
+        type: string
+        default: "120"
+    outputs:
+      decision:
+        description: pass, hold or fail
+        value: ${{ jobs.ready-to-merge.outputs.decision }}
+      approved:
+        value: ${{ jobs.approval.outputs.approved }}
+      merged:
+        value: ${{ jobs.merge.outputs.merged }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ready-to-merge:
+    name: ready to merge
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # download the gate results
+      issues: write # create the label
+      pull-requests: write # label and comment on the pull request
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+      app_url: ${{ steps.decide.outputs.app_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Collect the gate results
+        run: |
+          mkdir -p results
+          gh run download "$RUN_ID" --repo "$REPO" --pattern 'gate-branch-*' --dir results 2> /dev/null || true
+          gh run download "$RUN_ID" --repo "$REPO" --name env-launch-branch --dir results/launch 2> /dev/null || true
+          find results -name gate.json -print
+      - name: Decide and report
+        id: decide
+        env:
+          LABEL: ${{ inputs.ready_to_merge_label || 'ready-to-merge' }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          DURATION: ${{ inputs.duration || '120' }}
+          GATES: ${{ inputs.gates }}
+          CVE_ON_FAIL: ${{ inputs.cve_on_fail }}
+          UNIT: ${{ inputs.unit_result }}
+          BUILD: ${{ inputs.build_result }}
+          SCAN: ${{ inputs.scan_result }}
+          LAUNCH: ${{ inputs.launch_result }}
+          AUTO_MERGE: >-
+            ${{ inputs.auto_merge && github.base_ref == inputs.baseline_branch
+            && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: .flow-tools/scripts/flow/ready-to-merge.sh results
+
+  approval:
+    name: approval
+    needs: [ready-to-merge]
+    # The hold: a reviewer of the merge-approval environment tries the URL and approves or rejects.
+    if: ${{ always() && needs.ready-to-merge.outputs.decision == 'hold' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: merge-approval
+      url: ${{ needs.ready-to-merge.outputs.app_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+    permissions:
+      issues: write
+      pull-requests: write # add the label once approved
+    outputs:
+      approved: ${{ steps.record.outputs.approved }}
+    steps:
+      - name: Record the approval
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ inputs.ready_to_merge_label || 'ready-to-merge' }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr edit "$PR" --repo "$REPO" --add-label "$LABEL"
+          echo "approved=true" >> "$GITHUB_OUTPUT"
+          echo "### Approved for merge" >> "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    name: merge
+    needs: [ready-to-merge, approval]
+    if: >-
+      ${{ always() && inputs.auto_merge && needs.ready-to-merge.result == 'success'
+      && (needs.ready-to-merge.outputs.decision == 'pass' || needs.approval.result == 'success')
+      && github.base_ref == inputs.baseline_branch
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # merge
+      pull-requests: write # merge
+      actions: write # start the baseline run
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      BASELINE_BRANCH: ${{ inputs.baseline_branch }}
+      # the app's own workflow (github context is the caller's), which the baseline run starts
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+    steps:
+      - name: Check that the flow may merge it
+        id: allowed
+        run: |
+          # the job token may not merge changes to workflow files: those are merged by hand
+          if gh pr view "$PR" --repo "$REPO" --json files -q '.files[].path' | grep -q '^\.github/workflows/'; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::#$PR changes workflow files; GitHub only lets a person merge it"
+            gh pr comment "$PR" --repo "$REPO" --body \
+              "Ready to merge, but it changes workflow files, which the flow is not allowed to merge: please merge it by hand."
+          else
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Merge the pull request
+        id: merge
+        if: ${{ steps.allowed.outputs.allowed == 'true' }}
+        run: |
+          gh pr merge "$PR" --repo "$REPO" --merge --match-head-commit "$SHA"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "### Merged #$PR (\`${SHA:0:7}\`) into $BASELINE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
+      - name: Start the baseline run
+        if: ${{ steps.allowed.outputs.allowed == 'true' }}
+        run: |
+          workflow=${WORKFLOW_REF%@*}
+          workflow=${workflow##*/}
+          gh workflow run "$workflow" --repo "$REPO" --ref "$BASELINE_BRANCH" -f base_ref="$BASE_SHA"
+          echo "Started $workflow on $BASELINE_BRANCH (changes since \`${BASE_SHA:0:7}\`)" >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR" --repo "$REPO" --body \
+            "Merged by the end-to-end flow; the $BASELINE_BRANCH run that versions, tests and releases it has started."

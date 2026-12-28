@@ -1,0 +1,79 @@
+name: "Flow module: 10. Flow summary"
+
+# Called by app-flow.yml at the end of every run: one table on the run page with every stage of
+# the flow and how it ended, and every gate (scripts/flow/flow-summary.sh).
+
+on:
+  workflow_call:
+    inputs:
+      results:
+        description: toJSON(needs) of the calling job
+        type: string
+        required: true
+      version:
+        type: string
+        default: ""
+      changed:
+        type: string
+        default: ""
+      gates:
+        type: string
+        default: "[]"
+      cve_on_fail:
+        type: string
+        default: ""
+      decision:
+        type: string
+        default: ""
+      torque_space:
+        type: string
+        default: ""
+      auto_merge:
+        type: boolean
+        default: true
+      baseline_branch:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  summary:
+    name: summary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # download the gate results
+    steps:
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Collect the gate results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p results
+          gh run download "$RUN_ID" --repo "$REPO" --pattern 'gate-*' --dir results 2> /dev/null || true
+      - name: Write the flow summary
+        env:
+          NEEDS: ${{ inputs.results }}
+          VERSION: ${{ inputs.version }}
+          CHANGED: ${{ inputs.changed }}
+          TORQUE_SPACE: ${{ inputs.torque_space }}
+          GATES: ${{ inputs.gates }}
+          CVE_ON_FAIL: ${{ inputs.cve_on_fail }}
+          DECISION: ${{ inputs.decision }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
+          BASELINE_BRANCH: ${{ inputs.baseline_branch }}
+        run: .flow-tools/scripts/flow/flow-summary.sh results >> "$GITHUB_STEP_SUMMARY"
