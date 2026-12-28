@@ -1,0 +1,60 @@
+name: "Flow module: 5. Version the images"
+
+# Stage 5 of the end-to-end flow (called by app-flow.yml): adds the run's version tag to every
+# image the run built, where "baseline" is in each image's baseline tag.
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: Plan's matrix, JSON array of {name, image, ref, baseline_ref}
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+    outputs:
+      version:
+        value: ${{ jobs.version.outputs.version }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: version the images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # add tags in GHCR
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      MATRIX: ${{ inputs.matrix }}
+    steps:
+      - name: Use the version from Plan
+        id: version
+        env:
+          PLANNED: ${{ inputs.version }}
+        run: |
+          echo "version=$PLANNED" >> "$GITHUB_OUTPUT"
+          echo "### Version: \`$PLANNED\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tag every image this run built
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          jq -r '.[] | "\(.ref) \(.baseline_ref)"' <<< "$MATRIX" | while read -r ref baseline; do
+            versioned="${baseline/:baseline/:$VERSION}"
+            docker buildx imagetools create --tag "$versioned" "$ref"
+            echo "- \`$versioned\`" >> "$GITHUB_STEP_SUMMARY"
+          done

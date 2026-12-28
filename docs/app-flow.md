@@ -3,7 +3,39 @@
 `.github/workflows/app-flow.yml` is the end-to-end flow every app repo runs
 (retail-store-sample-app, microservices-demo, opentelemetry-demo). Each app keeps a small
 `end-to-end-app-flow.yaml` with its triggers and settings and calls this workflow, pinned to a
-commit of this repo; the scripts it runs are in `scripts/flow/`.
+commit of this repo.
+
+## Modules
+
+`app-flow.yml` is the master: it only wires the stages together. Each stage is its own reusable
+workflow, and each module runs its scripts from `scripts/flow/`, checked out from the same
+repository and commit as the module itself (`job.workflow_repository`, `job.workflow_sha`), so the
+pin on the app's `uses:` line decides everything that runs.
+
+| Stage                    | Module                      | Runs                                     | Scripts                                       |
+| ------------------------ | --------------------------- | ---------------------------------------- | --------------------------------------------- |
+| 1. Plan                  | `flow-plan.yml`             | once                                     | `gates.py`, `plan-builds.sh`                  |
+| 2. Unit tests            | `flow-unit-tests.yml`       | per changed component                    | the app's `unit-tests.sh`                     |
+| 3. Build and store       | `flow-build.yml`            | per changed component                    | docker build, or the app's build script       |
+| 4. CVE scan              | `flow-scan.yml`             | per changed component                    | `cve-counts.sh`, `cve-gate.sh`                |
+| 5. Version the images    | `flow-version.yml`          | once                                     |                                               |
+| 6. Report to Linear      | `report-cves-to-linear.yml` | per component, and once for GitHub alerts | `cve-report.py`, `linear-sync.py`             |
+| 7. Launch                | `flow-launch.yml`           | per environment variant                  | `deploy-versions.sh`                          |
+| 8. Gates                 | `flow-gate.yml`             | per gate and variant                     | `run-gate.sh`, `pass-rate.sh`, `linear-gate.sh` |
+| 9. Finish (baseline)     | `flow-release.yml`          | baseline branch                          | `release-notes.sh`                            |
+| 9. Finish (pull request) | `flow-merge.yml`            | pull requests: ready to merge, approval, merge | `ready-to-merge.sh`                     |
+| 10. End environment      | `flow-end-environment.yml`  | per variant, when environments are not kept |                                            |
+| 10. Flow summary         | `flow-summary.yml`          | always                                   | `flow-summary.sh`                             |
+
+Modules hand data to each other through Plan's outputs and these artifacts:
+`cve-<component>` (scan → Report to Linear), `env-launch-<variant>` (Launch → Gates, Finish, End
+environment) and `gate-<variant>-<slug>` (Gates → Finish, Flow summary).
+
+To reorder independent stages, change the `needs:` lists in `app-flow.yml`, keeping each artifact
+produced before the stage that reads it. To add a stage, write a `flow-<stage>.yml` module with a
+`workflow_call` trigger, call it from the master, and give the calling job the token permissions
+its jobs need (a module can only lower them). `tests/test_flow_workflows.py` checks the wiring:
+inputs, secrets, needs, outputs, permissions and scripts.
 
 ## Stages
 
@@ -156,7 +188,7 @@ Both read Linear with the app's `LINEAR_API_KEY` secret.
 
 | File                                           | Purpose                                                                                                                  |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `.github/workflows/end-to-end-app-flow.yaml`   | triggers, manual-run options, the app's settings, `uses: knadendla/demo-todo-items/.github/workflows/app-flow.yml@<sha>` |
+| `.github/workflows/end-to-end-app-flow.yaml`   | triggers, manual-run options, the app's settings, `uses: knadendla/my-release-workflows/.github/workflows/app-flow.yml@<sha>` (`tools_ref` is no longer needed) |
 | `.github/scripts/components.txt`               | `<name> <source paths> <image> <blueprint input or ->` per component                                                     |
 | `.github/scripts/unit-tests.sh`                | `unit-tests.sh <component>`: the component's unit tests                                                                  |
 | `blueprints/<app>.yaml` (+ the files it loads) | the Torque blueprint                                                                                                     |
@@ -186,6 +218,8 @@ App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_
 
 ## Changing the flow
 
-Change `app-flow.yml` or `scripts/flow/` here, then move each app's `uses:` line and `tools_ref`
-to the new commit; an app only gets a change when its pin moves. Jobs show in the app as
-`Flow / <stage>`, so a required status check is `Flow / 9. Finish: ready to merge`.
+Change a module or `scripts/flow/` here, run `python3 -m unittest discover -s tests`, then move
+each app's `uses:` line to the new commit; an app only gets a change when its pin moves. The
+modules take their scripts from that same commit, so `tools_ref` no longer has to move with it.
+Jobs show in the app as `Flow / <stage> / <job>`, so the required status check for merging is
+`Flow / 9. Finish: merge / ready to merge`.

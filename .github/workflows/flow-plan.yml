@@ -1,0 +1,198 @@
+name: "Flow module: 1. Plan"
+
+# Stage 1 of the end-to-end flow (called by app-flow.yml): which components changed and must be
+# built, the version this run gives its images, and the app's gates.
+
+on:
+  workflow_call:
+    inputs:
+      baseline_branch:
+        type: string
+        required: true
+      components_file:
+        type: string
+        required: true
+      image_template:
+        type: string
+        required: true
+      tag_style:
+        type: string
+        required: true
+      shared_paths:
+        type: string
+        default: ""
+      shared_tag_from:
+        type: string
+        default: ""
+      gates_file:
+        type: string
+        required: true
+      base_ref:
+        type: string
+        default: ""
+      rebuild_all:
+        type: boolean
+        default: false
+      compare_with_baseline:
+        type: boolean
+        default: false
+      test_scope:
+        type: string
+        default: changed
+      test_types:
+        type: string
+        default: both
+      # older settings, only used when the app has no gates file
+      min_pass_rate:
+        type: string
+        default: ""
+      cve_fail_severity:
+        type: string
+        default: ""
+      cve_fail_mode:
+        type: string
+        default: ""
+      linear_max_open:
+        type: string
+        default: ""
+      extra_tests_command:
+        type: string
+        default: ""
+    outputs:
+      image_repository:
+        value: ${{ jobs.plan.outputs.image_repository }}
+      build_tag:
+        value: ${{ jobs.plan.outputs.build_tag }}
+      update_baseline:
+        value: ${{ jobs.plan.outputs.update_baseline }}
+      matrix:
+        value: ${{ jobs.plan.outputs.matrix }}
+      tags:
+        value: ${{ jobs.plan.outputs.tags }}
+      component_inputs:
+        value: ${{ jobs.plan.outputs.component_inputs }}
+      baseline_inputs:
+        value: ${{ jobs.plan.outputs.baseline_inputs }}
+      changed:
+        value: ${{ jobs.plan.outputs.changed }}
+      variants:
+        value: ${{ jobs.plan.outputs.variants }}
+      version:
+        value: ${{ jobs.plan.outputs.version }}
+      shared_tag:
+        value: ${{ jobs.plan.outputs.shared_tag }}
+      gates:
+        value: ${{ jobs.plan.outputs.gates }}
+      gate_matrix:
+        value: ${{ jobs.plan.outputs.gate_matrix }}
+      cve_severity:
+        value: ${{ jobs.plan.outputs.cve_severity }}
+      cve_mode:
+        value: ${{ jobs.plan.outputs.cve_mode }}
+      cve_on_fail:
+        value: ${{ jobs.plan.outputs.cve_on_fail }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read # check which baseline images exist
+    outputs:
+      image_repository: ${{ steps.names.outputs.image_repository }}
+      build_tag: ${{ steps.names.outputs.build_tag }}
+      update_baseline: ${{ steps.names.outputs.update_baseline }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tags: ${{ steps.plan.outputs.tags }}
+      component_inputs: ${{ steps.plan.outputs.component_inputs }}
+      baseline_inputs: ${{ steps.plan.outputs.baseline_inputs }}
+      changed: ${{ steps.plan.outputs.changed }}
+      variants: ${{ steps.names.outputs.variants }}
+      version: ${{ steps.names.outputs.version }}
+      shared_tag: ${{ steps.plan.outputs.shared_tag }}
+      gates: ${{ steps.gates.outputs.gates }}
+      gate_matrix: ${{ steps.gates.outputs.gate_matrix }}
+      cve_severity: ${{ steps.gates.outputs.cve_severity }}
+      cve_mode: ${{ steps.gates.outputs.cve_mode }}
+      cve_on_fail: ${{ steps.gates.outputs.cve_on_fail }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Compute image repository and build tag
+        id: names
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMPARE: ${{ inputs.compare_with_baseline }}
+          BASELINE_BRANCH: ${{ inputs.baseline_branch }}
+        run: |
+          if [ "$COMPARE" = "true" ]; then
+            echo 'variants=["branch","baseline"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'variants=["branch"]' >> "$GITHUB_OUTPUT"
+          fi
+          echo "image_repository=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "build_tag=b${RUN_NUMBER}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          # the baseline branch gets a release version; anything else a release candidate of this build
+          if [ "$EVENT" != "pull_request" ] && [ "$REF_NAME" = "$BASELINE_BRANCH" ]; then
+            echo "update_baseline=true" >> "$GITHUB_OUTPUT"
+            echo "version=v$(date -u +%Y.%m.%d)-${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          else
+            echo "update_baseline=false" >> "$GITHUB_OUTPUT"
+            echo "version=rc-b${RUN_NUMBER}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Read the gates
+        id: gates
+        env:
+          GATES_FILE: ${{ inputs.gates_file }}
+          VARIANTS: ${{ steps.names.outputs.variants }}
+          TEST_SCOPE: ${{ inputs.test_scope }}
+          TEST_TYPES: ${{ inputs.test_types }}
+          # only used when the app has no gates file
+          MIN_PASS_RATE: ${{ inputs.min_pass_rate }}
+          CVE_FAIL_SEVERITY: ${{ inputs.cve_fail_severity }}
+          CVE_FAIL_MODE: ${{ inputs.cve_fail_mode }}
+          LINEAR_MAX_OPEN: ${{ inputs.linear_max_open }}
+          EXTRA_TESTS_COMMAND: ${{ inputs.extra_tests_command }}
+        run: python3 .flow-tools/scripts/flow/gates.py "$GATES_FILE"
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Decide which components to build
+        id: plan
+        env:
+          BASE_REF: ${{ inputs.base_ref || github.event.pull_request.base.sha || github.event.before || format('origin/{0}', inputs.baseline_branch) }}
+          BUILD_TAG: ${{ steps.names.outputs.build_tag }}
+          IMAGE_TEMPLATE: ${{ steps.names.outputs.image_repository }}${{ inputs.image_template }}
+          TAG_STYLE: ${{ inputs.tag_style }}
+          SHARED_PATHS: ${{ inputs.shared_paths }}
+          SHARED_TAG_FROM: ${{ inputs.shared_tag_from }}
+          COMPONENTS_FILE: ${{ inputs.components_file }}
+          REBUILD_ALL: ${{ inputs.rebuild_all }}
+        run: |
+          if [ "$REBUILD_ALL" = "true" ]; then export BASE_REF=""; fi # empty BASE_REF builds everything
+          .flow-tools/scripts/flow/plan-builds.sh "$COMPONENTS_FILE" | tee -a "$GITHUB_STEP_SUMMARY"

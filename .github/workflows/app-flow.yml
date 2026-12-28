@@ -1,24 +1,33 @@
 name: App end-to-end flow
 
-# The end-to-end flow every app repo runs, from one place. Each app keeps its own small
-# end-to-end-app-flow.yaml with its triggers and settings, and calls this workflow:
+# The master of the end-to-end flow every app repo runs. Each app keeps its own small
+# end-to-end-app-flow.yaml with its triggers and settings and calls this workflow, pinned to a commit.
 #
-#   Plan -> Unit tests (per component) -> Build and store -> CVE scan + new-CVE gate (per component)
-#   -> Version the images -> Report to Linear (per component; a preview on pull requests)
-#   -> Launch (Torque) -> Gates (one job per gate in the app's .github/flow/gates.yml)
-#   -> Finish: release (baseline branch) or ready to merge -> approval -> merge (pull requests);
-#      a merge starts the baseline run, which releases it
-#   -> Flow summary
+# This file only wires the stages together. Each stage is its own reusable workflow (a module), and
+# the modules run the scripts in scripts/flow/, checked out from the same commit as the module:
 #
-# What stays in the app repo: its components file, unit test script, Torque blueprint, and
-# optional build script / extra test command. The scripts this workflow runs are in
-# scripts/flow/ of this repo, checked out at tools_ref (pass the same SHA as the uses: line).
-# Settings that live in the app repo's variables are passed in as inputs, so the app decides them.
+#   1. Plan                 flow-plan.yml              which components changed; the version; the gates
+#   2. Unit tests           flow-unit-tests.yml        per changed component
+#   3. Build and store      flow-build.yml             per changed component
+#   4. CVE scan             flow-scan.yml              per component, with the new-CVE gate
+#   5. Version the images   flow-version.yml
+#   6. Report to Linear     report-cves-to-linear.yml  per component, and the GitHub alerts
+#   7. Launch               flow-launch.yml            per environment variant (Torque)
+#   8. Gates                flow-gate.yml              one per gate in the app's .github/flow/gates.yml
+#   9. Finish               flow-release.yml           baseline branch: :baseline images + GitHub Release
+#                           flow-merge.yml             pull request: ready to merge -> approval -> merge
+#  10. End environment      flow-end-environment.yml   when environments are not kept
+#      Flow summary         flow-summary.yml
+#
+# To reorder independent stages change the needs: below, keeping the artifacts each stage reads
+# (cve-<component>, env-launch-<variant>, gate-<variant>-<slug>) produced before it. See
+# docs/app-flow.md.
 #
 # The caller must grant: contents: write, packages: write, pull-requests: write, issues: write,
 # security-events: read, actions: write; each app repo needs a merge-approval environment with its
-# reviewers (the hold after testing); LINEAR_API_KEY also feeds the CVE gate and the open-issues gate; and pass secrets (secrets: inherit is fine):
-# TORQUE_TOKEN, LINEAR_API_KEY, SECURITY_ALERTS_TOKEN (all optional).
+# reviewers (the hold after testing); and pass secrets (secrets: inherit is fine), all optional:
+# TORQUE_TOKEN, LINEAR_API_KEY (Linear reports, the CVE gate and the open-issues gate),
+# SECURITY_ALERTS_TOKEN.
 
 on:
   workflow_call:
@@ -37,9 +46,11 @@ on:
         type: string
         required: true
       tools_ref:
-        description: SHA of demo-todo-items to take the flow scripts from (same as the uses line)
+        description: >-
+          Not used any more: every module checks out the flow scripts from the same repository and
+          commit as itself. Kept so the apps' calls stay valid.
         type: string
-        required: true
+        default: ""
       baseline_branch:
         description: The branch whose pushes build baseline images and releases
         type: string
@@ -182,274 +193,88 @@ on:
 permissions:
   contents: read
 
-defaults:
-  run:
-    # bash with pipefail: a check piped into tee (cve-gate.sh | tee ...) must still fail its step
-    shell: bash
-
-env:
-  BASELINE_BRANCH: ${{ inputs.baseline_branch }}
-
 jobs:
   plan:
     name: 1. Plan
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read # check which baseline images exist
-    outputs:
-      image_repository: ${{ steps.names.outputs.image_repository }}
-      build_tag: ${{ steps.names.outputs.build_tag }}
-      update_baseline: ${{ steps.names.outputs.update_baseline }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      tags: ${{ steps.plan.outputs.tags }}
-      component_inputs: ${{ steps.plan.outputs.component_inputs }}
-      baseline_inputs: ${{ steps.plan.outputs.baseline_inputs }}
-      changed: ${{ steps.plan.outputs.changed }}
-      variants: ${{ steps.names.outputs.variants }}
-      version: ${{ steps.names.outputs.version }}
-      shared_tag: ${{ steps.plan.outputs.shared_tag }}
-      gates: ${{ steps.gates.outputs.gates }}
-      gate_matrix: ${{ steps.gates.outputs.gate_matrix }}
-      cve_severity: ${{ steps.gates.outputs.cve_severity }}
-      cve_mode: ${{ steps.gates.outputs.cve_mode }}
-      cve_on_fail: ${{ steps.gates.outputs.cve_on_fail }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check out the shared flow scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: knadendla/demo-todo-items
-          ref: ${{ inputs.tools_ref }}
-          path: .flow-tools
-          persist-credentials: false
-      - name: Compute image repository and build tag
-        id: names
-        env:
-          REPOSITORY: ${{ github.repository }}
-          RUN_NUMBER: ${{ github.run_number }}
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          EVENT: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          COMPARE: ${{ inputs.compare_with_baseline }}
-        run: |
-          if [ "$COMPARE" = "true" ]; then
-            echo 'variants=["branch","baseline"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'variants=["branch"]' >> "$GITHUB_OUTPUT"
-          fi
-          echo "image_repository=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-          echo "build_tag=b${RUN_NUMBER}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
-          # the baseline branch gets a release version; anything else a release candidate of this build
-          if [ "$EVENT" != "pull_request" ] && [ "$REF_NAME" = "$BASELINE_BRANCH" ]; then
-            echo "update_baseline=true" >> "$GITHUB_OUTPUT"
-            echo "version=v$(date -u +%Y.%m.%d)-${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          else
-            echo "update_baseline=false" >> "$GITHUB_OUTPUT"
-            echo "version=rc-b${RUN_NUMBER}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Read the gates
-        id: gates
-        env:
-          GATES_FILE: ${{ inputs.gates_file }}
-          VARIANTS: ${{ steps.names.outputs.variants }}
-          TEST_SCOPE: ${{ inputs.test_scope }}
-          TEST_TYPES: ${{ inputs.test_types }}
-          # only used when the app has no gates file
-          MIN_PASS_RATE: ${{ inputs.min_pass_rate }}
-          CVE_FAIL_SEVERITY: ${{ inputs.cve_fail_severity }}
-          CVE_FAIL_MODE: ${{ inputs.cve_fail_mode }}
-          LINEAR_MAX_OPEN: ${{ inputs.linear_max_open }}
-          EXTRA_TESTS_COMMAND: ${{ inputs.extra_tests_command }}
-        run: python3 .flow-tools/scripts/flow/gates.py "$GATES_FILE"
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Decide which components to build
-        id: plan
-        env:
-          BASE_REF: ${{ inputs.base_ref || github.event.pull_request.base.sha || github.event.before || format('origin/{0}', env.BASELINE_BRANCH) }}
-          BUILD_TAG: ${{ steps.names.outputs.build_tag }}
-          IMAGE_TEMPLATE: ${{ steps.names.outputs.image_repository }}${{ inputs.image_template }}
-          TAG_STYLE: ${{ inputs.tag_style }}
-          SHARED_PATHS: ${{ inputs.shared_paths }}
-          SHARED_TAG_FROM: ${{ inputs.shared_tag_from }}
-          COMPONENTS_FILE: ${{ inputs.components_file }}
-          REBUILD_ALL: ${{ inputs.rebuild_all }}
-        run: |
-          if [ "$REBUILD_ALL" = "true" ]; then export BASE_REF=""; fi # empty BASE_REF builds everything
-          .flow-tools/scripts/flow/plan-builds.sh "$COMPONENTS_FILE" | tee -a "$GITHUB_STEP_SUMMARY"
+      packages: read
+    uses: ./.github/workflows/flow-plan.yml
+    with:
+      baseline_branch: ${{ inputs.baseline_branch }}
+      components_file: ${{ inputs.components_file }}
+      image_template: ${{ inputs.image_template }}
+      tag_style: ${{ inputs.tag_style }}
+      shared_paths: ${{ inputs.shared_paths }}
+      shared_tag_from: ${{ inputs.shared_tag_from }}
+      gates_file: ${{ inputs.gates_file }}
+      base_ref: ${{ inputs.base_ref }}
+      rebuild_all: ${{ inputs.rebuild_all }}
+      compare_with_baseline: ${{ inputs.compare_with_baseline }}
+      test_scope: ${{ inputs.test_scope }}
+      test_types: ${{ inputs.test_types }}
+      min_pass_rate: ${{ inputs.min_pass_rate }}
+      cve_fail_severity: ${{ inputs.cve_fail_severity }}
+      cve_fail_mode: ${{ inputs.cve_fail_mode }}
+      linear_max_open: ${{ inputs.linear_max_open }}
+      extra_tests_command: ${{ inputs.extra_tests_command }}
 
   unit-tests:
     name: 2. Unit tests (${{ matrix.name }})
     needs: plan
     if: ${{ needs.plan.outputs.matrix != '[]' }}
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up .NET
-        if: ${{ contains(format(',{0},', inputs.dotnet_components), format(',{0},', matrix.name)) }}
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: ${{ inputs.dotnet_version }}
-      - name: Run the unit tests
-        # the app's unit test script says which tests each component has; a failure stops the build
-        env:
-          COMPONENT: ${{ matrix.name }}
-          SCRIPT: ${{ inputs.unit_tests_script }}
-        run: ./"$SCRIPT" "$COMPONENT"
+    uses: ./.github/workflows/flow-unit-tests.yml
+    with:
+      component: ${{ matrix.name }}
+      unit_tests_script: ${{ inputs.unit_tests_script }}
+      dotnet: ${{ contains(format(',{0},', inputs.dotnet_components), format(',{0},', matrix.name)) }}
+      dotnet_version: ${{ inputs.dotnet_version }}
 
   build:
     name: 3. Build and store (${{ matrix.name }})
     needs: [plan, unit-tests]
     if: ${{ needs.plan.outputs.matrix != '[]' && needs.unit-tests.result == 'success' }}
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write # push images to GHCR
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    env:
-      REF: ${{ matrix.ref }}
-      BASELINE_REF: ${{ matrix.baseline_ref }}
-      UPDATE_BASELINE: ${{ needs.plan.outputs.update_baseline }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Pick the build context
-        id: context
-        if: ${{ inputs.build_script == '' }}
-        env:
-          NAME: ${{ matrix.name }}
-          TEMPLATE: ${{ inputs.build_context }}
-          OVERRIDES: ${{ inputs.build_context_overrides }}
-        run: |
-          context=$(jq -r --arg n "$NAME" '.[$n] // empty' <<< "$OVERRIDES")
-          echo "context=${context:-${TEMPLATE//\{name\}/$NAME}}" >> "$GITHUB_OUTPUT"
-      - name: Build and push image with the app's build script
-        if: ${{ inputs.build_script != '' }}
-        env:
-          NAME: ${{ matrix.name }}
-          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
-          BUILD_TAG: ${{ needs.plan.outputs.build_tag }}
-          SCRIPT: ${{ inputs.build_script }}
-        run: ./"$SCRIPT" "$NAME" "$REF"
-      - name: Build and push image
-        if: ${{ inputs.build_script == '' }}
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ steps.context.outputs.context }}
-          push: true
-          tags: ${{ matrix.ref }}
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+    uses: ./.github/workflows/flow-build.yml
+    with:
+      component: ${{ matrix.name }}
+      ref: ${{ matrix.ref }}
+      image_repository: ${{ needs.plan.outputs.image_repository }}
+      build_tag: ${{ needs.plan.outputs.build_tag }}
+      build_context: ${{ inputs.build_context }}
+      build_context_overrides: ${{ inputs.build_context_overrides }}
+      build_script: ${{ inputs.build_script }}
 
   scan-images:
     name: 4. CVE scan (${{ matrix.name }})
     needs: [plan, build]
     if: ${{ needs.plan.outputs.matrix != '[]' && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    env:
-      NAME: ${{ matrix.name }}
-      REF: ${{ matrix.ref }}
-      TRIVY_IMAGE: aquasec/trivy:0.77.0
-    steps:
-      - name: Check out the shared flow scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: knadendla/demo-todo-items
-          ref: ${{ inputs.tools_ref }}
-          path: .flow-tools
-          persist-credentials: false
-      - name: Pick the weekly database cache key
-        id: week
-        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
-      - name: Restore the Trivy database cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ runner.temp }}/trivy-cache
-          key: trivy-db-${{ steps.week.outputs.week }}
-          restore-keys: trivy-db-
-      - name: Scan the image
-        run: |
-          mkdir -p cve-results
-          docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image \
-            --quiet --scanners vuln --format json --timeout 15m "$REF" > "cve-results/$NAME.json"
-          {
-            echo "### CVEs in $NAME"
-            echo ""
-            echo "\`$REF\`"
-            echo ""
-            echo "| Critical | High | Medium | Low | Fixable |"
-            echo "| --- | --- | --- | --- | --- |"
-            jq -r '[.Results[]?.Vulnerabilities[]?] as $v
-              | "| \([$v[]|select(.Severity=="CRITICAL")]|length) | \([$v[]|select(.Severity=="HIGH")]|length)"
-              + " | \([$v[]|select(.Severity=="MEDIUM")]|length) | \([$v[]|select(.Severity=="LOW")]|length)"
-              + " | \([$v[]|select(.FixedVersion != null and .FixedVersion != "")]|length) |"' "cve-results/$NAME.json"
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: "Gate: new CVEs (against Linear)"
-        # The app's new-cves gate: in mode new only fixable CVEs that the component's open Linear issue
-        # does not list yet fail it; what Linear already tracks is known work. on_fail warn only reports.
-        if: ${{ needs.plan.outputs.cve_severity != '' }}
-        env:
-          APP: ${{ inputs.app }}
-          SEVERITIES: ${{ needs.plan.outputs.cve_severity }}
-          MODE: ${{ needs.plan.outputs.cve_mode }}
-          ON_FAIL: ${{ needs.plan.outputs.cve_on_fail }}
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-        run: |
-          if ! .flow-tools/scripts/flow/cve-gate.sh "$APP" "$NAME" "cve-results/$NAME.json" "$SEVERITIES" "$MODE" \
-            | tee -a "$GITHUB_STEP_SUMMARY"; then
-            [ "$ON_FAIL" = warn ] && echo "::warning::$NAME: new CVEs (gate set to warn)" && exit 0
-            exit 1
-          fi
-      - name: Name the report after the version this image will get
-        if: ${{ always() }}
-        env:
-          BASELINE_REF: ${{ matrix.baseline_ref }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          [ -s "cve-results/$NAME.json" ] || exit 0
-          versioned="${BASELINE_REF/:baseline/:$VERSION}"
-          jq --arg r "$versioned" '.ArtifactName = $r' "cve-results/$NAME.json" > report.json
-          mv report.json "cve-results/$NAME.json"
-      - name: Upload the scan result
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: cve-${{ matrix.name }}
-          path: cve-results
-          retention-days: 30
+    uses: ./.github/workflows/flow-scan.yml
+    with:
+      app: ${{ inputs.app }}
+      component: ${{ matrix.name }}
+      ref: ${{ matrix.ref }}
+      baseline_ref: ${{ matrix.baseline_ref }}
+      version: ${{ needs.plan.outputs.version }}
+      cve_severity: ${{ needs.plan.outputs.cve_severity }}
+      cve_mode: ${{ needs.plan.outputs.cve_mode }}
+      cve_on_fail: ${{ needs.plan.outputs.cve_on_fail }}
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
 
   tag:
     name: 5. Version the images
@@ -457,42 +282,13 @@ jobs:
     if: >-
       ${{ always() && needs.plan.result == 'success' && needs.build.result == 'success'
       && needs.scan-images.result != 'failure' && needs.scan-images.result != 'cancelled' }}
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write # add tags in GHCR
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    env:
-      MATRIX: ${{ needs.plan.outputs.matrix }}
-      UPDATE_BASELINE: ${{ needs.plan.outputs.update_baseline }}
-      RUN_NUMBER: ${{ github.run_number }}
-      BUILD_TAG: ${{ needs.plan.outputs.build_tag }}
-    steps:
-      - name: Use the version from Plan
-        id: version
-        env:
-          PLANNED: ${{ needs.plan.outputs.version }}
-        run: |
-          version="$PLANNED"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "### Version: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Tag every image this run built
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # the version tag sits where "baseline" is in each image's baseline tag
-          jq -r '.[] | "\(.ref) \(.baseline_ref)"' <<< "$MATRIX" | while read -r ref baseline; do
-            versioned="${baseline/:baseline/:$VERSION}"
-            docker buildx imagetools create --tag "$versioned" "$ref"
-            echo "- \`$versioned\`" >> "$GITHUB_STEP_SUMMARY"
-          done
+      packages: write
+    uses: ./.github/workflows/flow-version.yml
+    with:
+      matrix: ${{ needs.plan.outputs.matrix }}
+      version: ${{ needs.plan.outputs.version }}
 
   cve-to-linear:
     name: 6. Report to Linear (${{ matrix.name }})
@@ -510,14 +306,13 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     permissions:
       contents: read
-      security-events: read # code scanning alerts
+      security-events: read
     uses: ./.github/workflows/report-cves-to-linear.yml
     with:
       repo: ${{ inputs.app }}
       artifact: cve-${{ matrix.name }}
       github_alerts: false
       apply: ${{ needs.plan.outputs.update_baseline == 'true' }}
-      tools_ref: ${{ inputs.tools_ref }}
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
 
@@ -531,13 +326,12 @@ jobs:
       && needs.tag.result != 'cancelled' && needs.scan-images.result != 'cancelled' }}
     permissions:
       contents: read
-      security-events: read # code scanning alerts
+      security-events: read
     uses: ./.github/workflows/report-cves-to-linear.yml
     with:
       repo: ${{ inputs.app }}
       artifact: ""
       apply: ${{ needs.plan.outputs.update_baseline == 'true' }}
-      tools_ref: ${{ inputs.tools_ref }}
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
       SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
@@ -545,187 +339,114 @@ jobs:
   launch:
     name: 7. Launch (${{ matrix.variant }})
     needs: [plan, build, tag, cve-to-linear, alerts-to-linear]
-    # Deploys the blueprint with Torque and hands the URL to the test job. Until Torque is connected
-    # (TORQUE_SPACE unset) it is a placeholder that prints what it would launch.
     if: >-
       ${{ always() && needs.plan.result == 'success'
       && (needs.build.result == 'success' || needs.build.result == 'skipped')
       && (needs.tag.result == 'success' || needs.tag.result == 'skipped') }}
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read # the cluster pulls images with this job's short-lived token
+      packages: read
     strategy:
       fail-fast: false
       matrix:
         variant: ${{ fromJSON(needs.plan.outputs.variants) }}
-    env:
-      VARIANT: ${{ matrix.variant }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check out the shared flow scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: knadendla/demo-todo-items
-          ref: ${{ inputs.tools_ref }}
-          path: .flow-tools
-          persist-credentials: false
-      - name: List the versions to deploy
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          MATRIX: ${{ needs.plan.outputs.matrix }}
-          VERSION: ${{ needs.tag.outputs.version }}
-          COMPONENTS_FILE: ${{ inputs.components_file }}
-        run: |
-          mkdir -p env-launch
-          .flow-tools/scripts/flow/deploy-versions.sh "$COMPONENTS_FILE" "$VARIANT" | tee env-launch/versions.md
-          { echo "### Versions deployed to the $VARIANT environment"; cat env-launch/versions.md; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Launch environment (placeholder until Torque is connected)
-        if: ${{ inputs.torque_space == '' }}
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-          ENV_NAME: ${{ inputs.env_prefix }}-${{ needs.plan.outputs.build_tag }}-${{ matrix.variant }}
-          BLUEPRINT: ${{ inputs.blueprint || inputs.app }}
-          INPUTS: >-
-            ${{ inputs.shared_tag_input != '' && format('{0}={1},', inputs.shared_tag_input,
-            matrix.variant == 'baseline' && 'baseline' || needs.plan.outputs.shared_tag) || '' }}${{
-            matrix.variant == 'baseline' && needs.plan.outputs.baseline_inputs || needs.plan.outputs.component_inputs }}
-        run: |
-          echo "Would start Torque blueprint $BLUEPRINT from branch $BRANCH"
-          echo "  environment: $ENV_NAME"
-          echo "  inputs:      $INPUTS"
-          jq -n --arg v "$VARIANT" '{variant: $v, url: "not deployed (Torque not connected)",
-            environment_id: "", simulated: true}' > env-launch/launch.json
-          echo "**$VARIANT**: launch simulated; connect Torque to deploy for real" >> "$GITHUB_STEP_SUMMARY"
-      - name: Start environment
-        id: start
-        if: ${{ inputs.torque_space != '' }}
-        uses: QualiTorque/torque-start-environment@95b563407904526a7a2a345eacdf1447e9c7cda1 # v1.0.4
-        with:
-          space: ${{ inputs.torque_space }}
-          torque_token: ${{ secrets.TORQUE_TOKEN }}
-          torque_hostname: ${{ inputs.torque_hostname || 'portal.qtorque.io' }}
-          blueprint_name: ${{ inputs.blueprint || inputs.app }}
-          repository_name: ${{ inputs.torque_repository || inputs.app }}
-          branch: ${{ github.head_ref || github.ref_name }}
-          environment_name: ${{ inputs.env_prefix }}-${{ needs.plan.outputs.build_tag }}-${{ matrix.variant }}
-          duration: ${{ inputs.duration || '120' }}
-          timeout: ${{ inputs.torque_timeout }}
-          inputs: >-
-            agent=${{ inputs.torque_agent }},
-            image_repository=${{ needs.plan.outputs.image_repository }},
-            registry_username=${{ github.actor }},
-            registry_password=${{ github.token }},
-            ${{ inputs.shared_tag_input != '' && format('{0}={1},', inputs.shared_tag_input,
-            matrix.variant == 'baseline' && 'baseline' || needs.plan.outputs.shared_tag) || '' }}
-            ${{ matrix.variant == 'baseline' && needs.plan.outputs.baseline_inputs || needs.plan.outputs.component_inputs }}
-      - name: Read the store URL from the environment outputs
-        if: ${{ inputs.torque_space != '' }}
-        env:
-          DETAILS: ${{ steps.start.outputs.environment_details }}
-          ENV_ID: ${{ steps.start.outputs.environment_id }}
-        run: |
-          APP_URL=$(jq -r '[.. | objects | select(.name? == "app_url") | .value // empty] | first // empty' <<< "$DETAILS")
-          if [ -z "$APP_URL" ]; then
-            echo "::error::app_url output not found in the environment details"
-            exit 1
-          fi
-          jq -n --arg v "$VARIANT" --arg u "$APP_URL" --arg id "$ENV_ID" \
-            '{variant: $v, url: $u, environment_id: $id, simulated: false}' > env-launch/launch.json
-          echo "### $VARIANT environment: $APP_URL" >> "$GITHUB_STEP_SUMMARY"
-          echo "Environment ID: \`$ENV_ID\`" >> "$GITHUB_STEP_SUMMARY"
-      - name: Hand the environment to the test job
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: env-launch-${{ matrix.variant }}
-          path: env-launch
-          retention-days: 14
+    uses: ./.github/workflows/flow-launch.yml
+    with:
+      variant: ${{ matrix.variant }}
+      app: ${{ inputs.app }}
+      blueprint: ${{ inputs.blueprint }}
+      env_prefix: ${{ inputs.env_prefix }}
+      components_file: ${{ inputs.components_file }}
+      image_repository: ${{ needs.plan.outputs.image_repository }}
+      build_tag: ${{ needs.plan.outputs.build_tag }}
+      matrix: ${{ needs.plan.outputs.matrix }}
+      version: ${{ needs.tag.outputs.version }}
+      component_inputs: ${{ needs.plan.outputs.component_inputs }}
+      baseline_inputs: ${{ needs.plan.outputs.baseline_inputs }}
+      shared_tag_input: ${{ inputs.shared_tag_input }}
+      shared_tag: ${{ needs.plan.outputs.shared_tag }}
+      torque_space: ${{ inputs.torque_space }}
+      torque_agent: ${{ inputs.torque_agent }}
+      torque_hostname: ${{ inputs.torque_hostname }}
+      torque_repository: ${{ inputs.torque_repository }}
+      torque_timeout: ${{ inputs.torque_timeout }}
+      duration: ${{ inputs.duration }}
+    secrets:
+      TORQUE_TOKEN: ${{ secrets.TORQUE_TOKEN }}
 
   gates:
     name: "8. Gate: ${{ matrix.name }}"
     needs: [plan, launch]
-    # One job per gate in the app's gates file (see scripts/flow/gates.py for the kinds), each against
-    # the launched environment. A failed block or hold gate fails its job; a warn gate only reports.
-    # Until Torque is connected, gates that need the environment record a simulated result.
     if: >-
       ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.gate_matrix != '[]'
       && needs.launch.result != 'skipped' && needs.launch.result != 'cancelled' }}
-    runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read # the app's own test images
+      packages: read
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.gate_matrix) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check out the shared flow scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: knadendla/demo-todo-items
-          ref: ${{ inputs.tools_ref }}
-          path: .flow-tools
-          persist-credentials: false
-      - name: Get the launched environment
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: env-launch-${{ matrix.variant }}
-          path: env-launch
-      - name: Read the environment URL
-        run: |
-          {
-            echo "APP_URL=$(jq -r .url env-launch/launch.json)"
-            echo "SIMULATED=$(jq -r .simulated env-launch/launch.json)"
-          } >> "$GITHUB_ENV"
-      - name: Check out the verification suite
-        if: ${{ matrix.kind == 'verification-suite' && env.SIMULATED != 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ inputs.env_tests_repository || 'knadendla/demo-verification-suite' }}
-          ref: ${{ inputs.env_tests_ref || 'main' }}
-          path: env-tests-src
-          persist-credentials: false
-      - name: Log in to GHCR for the app's own tests
-        if: ${{ matrix.kind == 'command' && env.SIMULATED != 'true' }}
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Run the gate
-        env:
-          GATE: ${{ matrix.gate }}
-          VARIANT: ${{ matrix.variant }}
-          APP: ${{ inputs.app }}
-          REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
-          COMPONENTS: >-
-            ${{ (inputs.test_scope == 'all' || needs.plan.outputs.changed == 'all') && 'all'
-            || needs.plan.outputs.changed }}
-          SUITE_DIR: ${{ github.workspace }}/env-tests-src/env-tests
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          GH_TOKEN: ${{ github.token }}
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          PR_TEXT: ${{ github.event.pull_request.title }} ${{ github.head_ref }}
-          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
-          TAGS: ${{ needs.plan.outputs.tags }}
-        run: .flow-tools/scripts/flow/run-gate.sh "$GITHUB_WORKSPACE/gate-result" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Upload the gate result
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: gate-${{ matrix.variant }}-${{ matrix.slug }}
-          path: gate-result
-          retention-days: 14
+    uses: ./.github/workflows/flow-gate.yml
+    with:
+      gate: ${{ matrix.gate }}
+      slug: ${{ matrix.slug }}
+      kind: ${{ matrix.kind }}
+      variant: ${{ matrix.variant }}
+      app: ${{ inputs.app }}
+      components: >-
+        ${{ (inputs.test_scope == 'all' || needs.plan.outputs.changed == 'all') && 'all'
+        || needs.plan.outputs.changed }}
+      image_repository: ${{ needs.plan.outputs.image_repository }}
+      tags: ${{ needs.plan.outputs.tags }}
+      env_tests_repository: ${{ inputs.env_tests_repository }}
+      env_tests_ref: ${{ inputs.env_tests_ref }}
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+
+  release:
+    name: "9. Finish: release"
+    needs: [plan, build, scan-images, tag, cve-to-linear, alerts-to-linear, launch, gates]
+    # The baseline branch only, after the components were reported to Linear and every block or hold
+    # gate passed (tests are simulated while Torque is not connected; warn gates never stop it).
+    if: >-
+      ${{ always() && needs.plan.outputs.update_baseline == 'true' && needs.tag.result == 'success'
+      && needs.launch.result == 'success'
+      && (needs.gates.result == 'success' || needs.gates.result == 'skipped')
+      && needs.cve-to-linear.result != 'failure' && needs.alerts-to-linear.result != 'failure' }}
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/flow-release.yml
+    with:
+      matrix: ${{ needs.plan.outputs.matrix }}
+      version: ${{ needs.tag.outputs.version }}
+      scan_result: ${{ needs.scan-images.result }}
+      unit_tests_script: ${{ inputs.unit_tests_script }}
+      torque_space: ${{ inputs.torque_space }}
+
+  merge:
+    name: "9. Finish: merge"
+    needs: [plan, unit-tests, build, scan-images, launch, gates]
+    # Pull requests only, whatever happened before it, so its required check is never skipped.
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    permissions:
+      contents: write
+      actions: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/flow-merge.yml
+    with:
+      baseline_branch: ${{ inputs.baseline_branch }}
+      unit_result: ${{ needs.unit-tests.result }}
+      build_result: ${{ needs.build.result }}
+      scan_result: ${{ needs.scan-images.result }}
+      launch_result: ${{ needs.launch.result }}
+      gates: ${{ needs.plan.outputs.gates || '[]' }}
+      cve_on_fail: ${{ needs.plan.outputs.cve_on_fail }}
+      auto_merge: ${{ inputs.auto_merge }}
+      ready_to_merge_label: ${{ inputs.ready_to_merge_label }}
+      duration: ${{ inputs.duration }}
 
   end-environment:
     name: 10. End environment (${{ matrix.variant }})
@@ -735,394 +456,35 @@ jobs:
     if: >-
       ${{ always() && needs.launch.result == 'success' && inputs.torque_space != ''
       && (inputs.keep_environments == 'false' || (github.event_name == 'workflow_dispatch' && !inputs.keep_environment)) }}
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         variant: ${{ fromJSON(needs.plan.outputs.variants) }}
-    steps:
-      - name: Get the launched environment
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: env-launch-${{ matrix.variant }}
-          path: env-launch
-      - name: Read the environment id
-        run: echo "ENV_ID=$(jq -r '.environment_id // empty' env-launch/launch.json)" >> "$GITHUB_ENV"
-      - name: End environment
-        if: ${{ env.ENV_ID != '' }}
-        uses: QualiTorque/torque-end-environment@b14506258395ec40de22df993cf2704965ace52a # v1.0.1
-        with:
-          space: ${{ inputs.torque_space }}
-          torque_token: ${{ secrets.TORQUE_TOKEN }}
-          torque_hostname: ${{ inputs.torque_hostname || 'portal.qtorque.io' }}
-          environment_id: ${{ env.ENV_ID }}
-
-  release:
-    name: "9. Finish: release"
-    needs: [plan, build, scan-images, tag, cve-to-linear, alerts-to-linear, launch, gates]
-    # demo-baseline-v1 only, after the components were reported to Linear and every block or hold
-    # gate passed (tests are simulated while Torque is not connected; warn gates never stop it).
-    if: >-
-      ${{ always() && needs.plan.outputs.update_baseline == 'true' && needs.tag.result == 'success'
-      && needs.launch.result == 'success'
-      && (needs.gates.result == 'success' || needs.gates.result == 'skipped')
-      && needs.cve-to-linear.result != 'failure' && needs.alerts-to-linear.result != 'failure' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # create the release and its tag
-      packages: write # move the baseline tags
-    env:
-      MATRIX: ${{ needs.plan.outputs.matrix }}
-      VERSION: ${{ needs.tag.outputs.version }}
-      TORQUE_SPACE: ${{ inputs.torque_space }}
-      SCAN_RESULT: ${{ needs.scan-images.result }}
-      UNIT_TESTS_SCRIPT: ${{ inputs.unit_tests_script }}
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      SHA: ${{ github.sha }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-    steps:
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Promote the images to baseline
-        run: |
-          jq -r '.[] | "\(.ref) \(.baseline_ref)"' <<< "$MATRIX" | while read -r ref baseline; do
-            docker buildx imagetools create --tag "$baseline" "$ref"
-          done
-      - name: Create the release
-        run: |
-          if [ -n "$TORQUE_SPACE" ]; then
-            tests="passed in the Torque environment"
-          else
-            tests="simulated: Torque is not connected yet"
-          fi
-          {
-            echo "Baseline images built from \`$SHA\` and promoted to \`:baseline\`."
-            echo ""
-            echo "- Unit tests: passed (see $UNIT_TESTS_SCRIPT for what each component runs)"
-            echo "- CVE scan: $SCAN_RESULT (findings are reported to Linear)"
-            echo "- Environment tests: $tests"
-            echo ""
-            echo "| Component | Image |"
-            echo "| --- | --- |"
-            jq -r --arg v "$VERSION" '.[] | "| \(.name) | `\(.baseline_ref | sub(":baseline"; ":" + $v))` |"' <<< "$MATRIX"
-            echo ""
-            echo "[Pipeline run]($RUN_URL)"
-          } > notes.md
-          gh release create "$VERSION" --repo "$REPO" --target "$SHA" --title "$VERSION" --notes-file notes.md
-          echo "### Released $VERSION" >> "$GITHUB_STEP_SUMMARY"
-
-  ready-to-merge:
-    name: "9. Finish: ready to merge"
-    needs: [plan, unit-tests, build, scan-images, launch, gates]
-    # Pull requests only. Decides from the gates:
-    #   pass - every gate passed: merged automatically (Merge job)
-    #   hold - a hold gate failed, a gate was simulated (Torque not connected) or did not run: waits
-    #          for a reviewer on the merge-approval environment (Approval job), then merged
-    #   fail - unit tests, build, or a block gate failed (new CVEs, ...): not merged, no approval
-    #          can override it
-    # Runs whatever happened before it, so a required "9. Finish: ready to merge" check is never skipped.
-    if: ${{ always() && github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read # download the environment test results
-      issues: write # create the label
-      pull-requests: write # label and comment on the pull request
-    outputs:
-      decision: ${{ steps.decide.outputs.decision }}
-      app_url: ${{ steps.decide.outputs.app_url }}
-    env:
-      GH_TOKEN: ${{ github.token }}
-      LABEL: ${{ inputs.ready_to_merge_label || 'ready-to-merge' }}
-      PR: ${{ github.event.pull_request.number }}
-      REPO: ${{ github.repository }}
-      RUN_ID: ${{ github.run_id }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      SHA: ${{ github.event.pull_request.head.sha }}
-      DURATION: ${{ inputs.duration || '120' }}
-      GATES: ${{ needs.plan.outputs.gates }}
-      CVE_ON_FAIL: ${{ needs.plan.outputs.cve_on_fail }}
-      UNIT: ${{ needs.unit-tests.result }}
-      BUILD: ${{ needs.build.result }}
-      SCAN: ${{ needs.scan-images.result }}
-      LAUNCH: ${{ needs.launch.result }}
-      TORQUE_SPACE: ${{ inputs.torque_space }}
-      AUTO_MERGE: >-
-        ${{ inputs.auto_merge && github.base_ref == inputs.baseline_branch
-        && github.event.pull_request.head.repo.full_name == github.repository }}
-    steps:
-      - name: Collect the gate results
-        run: |
-          mkdir -p results
-          gh run download "$RUN_ID" --repo "$REPO" --pattern 'gate-branch-*' --dir results 2> /dev/null || true
-          gh run download "$RUN_ID" --repo "$REPO" --name env-launch-branch --dir results/launch 2> /dev/null || true
-          find results -name gate.json -print
-      - name: Decide and report
-        id: decide
-        run: |
-          blockers=() holds=() warnings=()
-          [ "$UNIT" = "failure" ] && blockers+=("Unit tests failed")
-          [ "$BUILD" = "failure" ] && blockers+=("Image build failed")
-          if [ "$SCAN" = "failure" ]; then
-            blockers+=("New CVEs: images bring fixable CVEs that Linear does not track yet (see the CVE scan jobs)")
-          fi
-          # every gate that runs as a job, from its result file; a gate with no result did not run
-          while read -r g; do
-            slug=$(jq -r .slug <<< "$g") name=$(jq -r .name <<< "$g")
-            r=results/gate-branch-$slug/gate.json
-            if [ ! -f "$r" ]; then
-              holds+=("$name: did not run (launch: $LAUNCH)")
-            elif jq -e .simulated "$r" > /dev/null; then
-              holds+=("$name: simulated, Torque is not connected, so a person has to check this change")
-            elif ! jq -e .ok "$r" > /dev/null; then
-              msg="$name: $(jq -r .detail "$r")"
-              case "$(jq -r .on_fail "$r")" in
-                block) blockers+=("$msg") ;; hold) holds+=("$msg") ;; *) warnings+=("$msg") ;;
-              esac
-            fi
-          done < <(jq -c '.[] | select(.kind != "new-cves")' <<< "$GATES")
-          app_url=$(jq -r '.url // empty' results/launch/launch.json 2> /dev/null || true)
-          case "$app_url" in http*) ;; *) app_url="" ;; esac
-
-          if [ ${#blockers[@]} -gt 0 ]; then decision=fail
-          elif [ ${#holds[@]} -gt 0 ]; then decision=hold
-          else decision=pass; fi
-          echo "decision=$decision" >> "$GITHUB_OUTPUT"
-          echo "app_url=$app_url" >> "$GITHUB_OUTPUT"
-
-          expires=$(date -u -d "+$DURATION minutes" '+%H:%M UTC')
-          {
-            echo "<!-- torque-env-report -->"
-            case "$decision-$AUTO_MERGE" in
-              pass-true) echo "## ✅ Ready to merge: merging automatically" ;;
-              pass-*) echo "## ✅ Ready to merge" ;;
-              hold-true) echo "## ⏸ Waiting for approval, then merging automatically" ;;
-              hold-*) echo "## ⏸ Waiting for approval" ;;
-              *) echo "## ❌ Not ready to merge" ;;
-            esac
-            echo ""
-            echo "Commit \`${SHA:0:7}\` · [pipeline run]($RUN_URL)$([ -n "$app_url" ] && echo " · environment: $app_url (up until ~$expires)")"
-            echo ""
-            echo "| Gate | On fail | Result |"
-            echo "| --- | --- | --- |"
-            icon() { case "$1" in success) echo "✅ passed";; failure) echo "❌ failed";; skipped) echo "➖ nothing to check";; *) echo "⏹ $1";; esac; }
-            echo "| Unit tests | block | $(icon "$UNIT") |"
-            if [ -n "$CVE_ON_FAIL" ]; then echo "| New CVEs | $CVE_ON_FAIL | $(icon "$SCAN") |"; fi
-            while read -r g; do
-              slug=$(jq -r .slug <<< "$g") r=results/gate-branch-$(jq -r .slug <<< "$g")/gate.json
-              if [ -f "$r" ]; then
-                jq -r '"| \(.name) | \(.on_fail) | \(if .simulated then "⏸ simulated" elif .ok then "✅" else "❌" end) \(.detail) |"' "$r"
-              else
-                jq -r '"| \(.name) | \(.on_fail) | ➖ did not run |"' <<< "$g"
-              fi
-            done < <(jq -c '.[] | select(.kind != "new-cves")' <<< "$GATES")
-            echo ""
-            if [ -f results/launch/versions.md ]; then
-              echo "**Versions deployed**"
-              echo ""
-              cat results/launch/versions.md
-              echo ""
-            fi
-            if [ ${#warnings[@]} -gt 0 ]; then
-              echo "**Warnings** (do not stop the merge):"
-              for r in "${warnings[@]}"; do echo "- $r"; done
-              echo ""
-            fi
-            if [ ${#blockers[@]} -gt 0 ]; then
-              echo ""
-              echo "**Blocking:**"
-              for r in "${blockers[@]}"; do echo "- $r"; done
-            elif [ ${#holds[@]} -gt 0 ]; then
-              echo ""
-              echo "**Needs approval:**"
-              for r in "${holds[@]}"; do echo "- $r"; done
-              echo ""
-              echo "Try the environment, then approve or reject the **merge-approval** step in the [pipeline run]($RUN_URL)."
-            fi
-          } > comment.md
-          cat comment.md >> "$GITHUB_STEP_SUMMARY"
-
-          # one comment per PR, updated on every run
-          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-            --jq '.[] | select(.body | startswith("<!-- torque-env-report -->")) | .id' | tail -1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md > /dev/null
-          else
-            gh pr comment "$PR" --repo "$REPO" --body-file comment.md
-          fi
-
-          gh label create "$LABEL" --repo "$REPO" --color 0E8A16 \
-            --description "Met the end-to-end flow's merge bar, or was approved" 2> /dev/null || true
-          if [ "$decision" = pass ]; then
-            gh pr edit "$PR" --repo "$REPO" --add-label "$LABEL"
-          else
-            gh pr edit "$PR" --repo "$REPO" --remove-label "$LABEL" || true
-          fi
-          for r in "${blockers[@]}"; do echo "::error::$r"; done
-          for r in "${holds[@]}"; do echo "::warning::$r"; done
-          [ "$decision" != fail ]
-
-  approval:
-    name: "9. Finish: approval"
-    needs: [ready-to-merge]
-    # The hold: a reviewer of the merge-approval environment tries the URL and approves or rejects.
-    if: ${{ always() && needs.ready-to-merge.outputs.decision == 'hold' }}
-    runs-on: ubuntu-latest
-    environment:
-      name: merge-approval
-      url: ${{ needs.ready-to-merge.outputs.app_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
-    permissions:
-      issues: write
-      pull-requests: write # add the label once approved
-    steps:
-      - name: Record the approval
-        env:
-          GH_TOKEN: ${{ github.token }}
-          LABEL: ${{ inputs.ready_to_merge_label || 'ready-to-merge' }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: |
-          gh pr edit "$PR" --repo "$REPO" --add-label "$LABEL"
-          echo "### Approved for merge" >> "$GITHUB_STEP_SUMMARY"
-
-  merge:
-    name: "9. Finish: merge"
-    needs: [ready-to-merge, approval]
-    # Merges once the tests met the bar or a reviewer approved, only into the baseline branch,
-    # only from this repository, and only the commit that was tested. A merge made with the job
-    # token does not start push workflows, so this starts the baseline run itself.
-    if: >-
-      ${{ always() && inputs.auto_merge && needs.ready-to-merge.result == 'success'
-      && (needs.ready-to-merge.outputs.decision == 'pass' || needs.approval.result == 'success')
-      && github.base_ref == inputs.baseline_branch
-      && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # merge
-      pull-requests: write # merge
-      actions: write # start the baseline run
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PR: ${{ github.event.pull_request.number }}
-      REPO: ${{ github.repository }}
-      SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      WORKFLOW_REF: ${{ github.workflow_ref }}
-    steps:
-      - name: Check that the flow may merge it
-        id: allowed
-        run: |
-          # the job token may not merge changes to workflow files: those are merged by hand
-          if gh pr view "$PR" --repo "$REPO" --json files -q '.files[].path' | grep -q '^\.github/workflows/'; then
-            echo "allowed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::#$PR changes workflow files; GitHub only lets a person merge it"
-            gh pr comment "$PR" --repo "$REPO" --body \
-              "Ready to merge, but it changes workflow files, which the flow is not allowed to merge: please merge it by hand."
-          else
-            echo "allowed=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Merge the pull request
-        if: ${{ steps.allowed.outputs.allowed == 'true' }}
-        run: |
-          gh pr merge "$PR" --repo "$REPO" --merge --match-head-commit "$SHA"
-          echo "### Merged #$PR (\`${SHA:0:7}\`) into $BASELINE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
-      - name: Start the baseline run
-        if: ${{ steps.allowed.outputs.allowed == 'true' }}
-        run: |
-          workflow=${WORKFLOW_REF%@*}
-          workflow=${workflow##*/}
-          gh workflow run "$workflow" --repo "$REPO" --ref "$BASELINE_BRANCH" -f base_ref="$BASE_SHA"
-          echo "Started $workflow on $BASELINE_BRANCH (changes since \`${BASE_SHA:0:7}\`)" >> "$GITHUB_STEP_SUMMARY"
-          gh pr comment "$PR" --repo "$REPO" --body \
-            "Merged by the end-to-end flow; the $BASELINE_BRANCH run that versions, tests and releases it has started."
+    uses: ./.github/workflows/flow-end-environment.yml
+    with:
+      variant: ${{ matrix.variant }}
+      torque_space: ${{ inputs.torque_space }}
+      torque_hostname: ${{ inputs.torque_hostname }}
+    secrets:
+      TORQUE_TOKEN: ${{ secrets.TORQUE_TOKEN }}
 
   summary:
     name: 10. Flow summary
     needs:
-      [
-        plan,
-        unit-tests,
-        build,
-        scan-images,
-        cve-to-linear,
-        alerts-to-linear,
-        tag,
-        launch,
-        gates,
-        end-environment,
-        release,
-        ready-to-merge,
-        approval,
-        merge,
-      ]
-    # One table on the run page: every stage of the flow and how it ended.
+      [plan, unit-tests, build, scan-images, tag, cve-to-linear, alerts-to-linear, launch, gates,
+       release, merge, end-environment]
     if: ${{ always() }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Collect the gate results
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.run_id }}
-          REPO: ${{ github.repository }}
-        run: |
-          mkdir -p results
-          gh run download "$RUN_ID" --repo "$REPO" --pattern 'gate-*' --dir results 2> /dev/null || true
-      - name: Write the flow summary
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          VERSION: ${{ needs.tag.outputs.version }}
-          CHANGED: ${{ needs.plan.outputs.changed }}
-          TORQUE_SPACE: ${{ inputs.torque_space }}
-          GATES: ${{ needs.plan.outputs.gates }}
-          CVE_ON_FAIL: ${{ needs.plan.outputs.cve_on_fail }}
-          AUTO_MERGE: ${{ inputs.auto_merge }}
-        run: |
-          icon() { case "$1" in success) echo "✅ passed";; failure) echo "❌ failed";; cancelled) echo "⏹ cancelled";; *) echo "➖ skipped";; esac; }
-          result() { jq -r --arg j "$1" '.[$j].result' <<< "$NEEDS"; }
-          row() { echo "| $1 | $(icon "$(result "$2")") | $3 |"; }
-          mode="placeholder (Torque not connected)"
-          [ -n "$TORQUE_SPACE" ] && mode="Torque space \`$TORQUE_SPACE\`"
-          {
-            echo "## End-to-end app flow"
-            echo ""
-            echo "Branch \`${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}\` · event \`$GITHUB_EVENT_NAME\` · changed: \`${CHANGED:-none}\` · version: \`${VERSION:-none}\`"
-            echo ""
-            echo "| Stage | Result | Notes |"
-            echo "| --- | --- | --- |"
-            row "1. Plan" plan "which components changed; the version; the gates"
-            row "2. Unit tests" unit-tests "one line per changed component"
-            row "3. Build and store" build "one line per changed component, pushed to GHCR"
-            row "4. CVE scan" scan-images "one line per component, with the new-CVE gate"
-            row "5. Version the images" tag "${VERSION:-no new images}"
-            row "6. Report to Linear" cve-to-linear "one line per component; a preview on pull requests"
-            row "6. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
-            row "7. Launch" launch "$mode"
-            row "8. Gates" gates "one line per gate, table below"
-            row "9. Finish: release" release "demo-baseline-v1: images become \`:baseline\`, GitHub Release"
-            row "9. Finish: ready to merge" ready-to-merge "pull request: pass, hold for approval, or fail"
-            row "9. Finish: approval" approval "pull request, only when held"
-            row "9. Finish: merge" merge "pull request; starts the baseline run, which releases it"
-            row "10. End environment" end-environment "when KEEP_ENVIRONMENTS=false"
-            echo ""
-            echo "### Gates"
-            echo ""
-            echo "| Gate | Kind | On fail | Result |"
-            echo "| --- | --- | --- | --- |"
-            echo "| Unit tests | always on | block | $(icon "$(result unit-tests)") |"
-            if [ -n "$CVE_ON_FAIL" ]; then echo "| New CVEs | new-cves | $CVE_ON_FAIL | $(icon "$(result scan-images)") |"; fi
-            while read -r g; do
-              for r in results/gate-*-"$(jq -r .slug <<< "$g")"/gate.json; do
-                if [ -f "$r" ]; then
-                  jq -r '"| \(.name)\(if .variant != "branch" then " (\(.variant))" else "" end) | \(.kind) | \(.on_fail) | \(if .simulated then "⏸ simulated" elif .ok then "✅" else "❌" end) \(.detail) |"' "$r"
-                else
-                  jq -r '"| \(.name) | \(.kind) | \(.on_fail) | ➖ did not run |"' <<< "$g"
-                fi
-              done
-            done < <(jq -c '.[] | select(.kind != "new-cves")' <<< "${GATES:-[]}")
-            echo ""
-            echo "Merging: $([ "$AUTO_MERGE" = true ] && echo "automatic when every gate passes" || echo "by hand (\`AUTO_MERGE=false\`)"). Gates are set in the app's \`.github/flow/gates.yml\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/flow-summary.yml
+    with:
+      results: ${{ toJSON(needs) }}
+      version: ${{ needs.tag.outputs.version }}
+      changed: ${{ needs.plan.outputs.changed }}
+      gates: ${{ needs.plan.outputs.gates || '[]' }}
+      cve_on_fail: ${{ needs.plan.outputs.cve_on_fail }}
+      decision: ${{ needs.merge.outputs.decision }}
+      torque_space: ${{ inputs.torque_space }}
+      auto_merge: ${{ inputs.auto_merge }}
+      baseline_branch: ${{ inputs.baseline_branch }}

@@ -1,0 +1,50 @@
+name: "Flow module: 2. Unit tests"
+
+# Stage 2 of the end-to-end flow (called by app-flow.yml once per changed component): the app's
+# unit test script for one component. A failure stops the flow.
+
+on:
+  workflow_call:
+    inputs:
+      component:
+        type: string
+        required: true
+      unit_tests_script:
+        description: Script run as <script> <component>
+        type: string
+        required: true
+      dotnet:
+        description: The component's unit tests need .NET
+        type: boolean
+        default: false
+      dotnet_version:
+        type: string
+        default: 11.0.x
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unit-tests:
+    name: unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up .NET
+        if: ${{ inputs.dotnet }}
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+      - name: Run the unit tests
+        # the app's unit test script says which tests each component has
+        env:
+          COMPONENT: ${{ inputs.component }}
+          SCRIPT: ${{ inputs.unit_tests_script }}
+        run: ./"$SCRIPT" "$COMPONENT"

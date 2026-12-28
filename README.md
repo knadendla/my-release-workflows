@@ -1,4 +1,4 @@
-# Demo todo items
+# My release workflows
 
 The backlog for the Devin engineering evaluation lives in **Linear**
 ([workspace](https://linear.app/kishore-nadendla), team **KIS**). Issues are written there and Devin
@@ -16,17 +16,20 @@ an issue in the repo's Linear project, is updated as findings change, and is clo
 [demo-verification-suite](https://github.com/knadendla/demo-verification-suite).
 
 ```
-demo-todo-items/
+my-release-workflows/
 ├── scripts/
 │   ├── cve-scan.sh                Trivy scan of the images in cve-images.txt -> .cve-work/
 │   ├── cve-report.py              used by cve-scan.sh
 │   └── linear-sync.py             scan results and GitHub alerts -> Linear issues
 ├── backlog/                       Linear client, issue text for scans (cve.py) and GitHub alerts
+├── scripts/flow/                  scripts the end-to-end flow's modules run
 ├── .github/workflows/
+│   ├── app-flow.yml               the end-to-end app flow: the master, which calls one module per stage
+│   ├── flow-*.yml                 the stage modules (plan, build, scan, ..., merge, summary)
 │   ├── cve-to-linear.yml          daily: scan the baseline images, then sync to Linear
 │   └── report-cves-to-linear.yml  called by each app repo when it builds new baseline images
 ├── RUN_RECORD_TEMPLATE.md         copy per story run
-└── tests/
+└── tests/                         offline tests, including the flow's wiring
 ```
 
 ## Linear
@@ -117,7 +120,7 @@ repos: GitHub interaction limits, set to "collaborators only". GitHub caps them 
 renew them before **2027-06-26**:
 
 ```bash
-for r in demo-todo-items retail-store-sample-app microservices-demo opentelemetry-demo; do
+for r in my-release-workflows retail-store-sample-app microservices-demo opentelemetry-demo; do
   gh api -X PUT repos/knadendla/$r/interaction-limits -f limit=collaborators_only -f expiry=six_months
 done
 ```

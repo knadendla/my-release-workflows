@@ -11,8 +11,7 @@ name: Report security findings to Linear
 #   - Baseline rescan (scan_baseline: true): Trivy rescans the repo's :baseline images listed in
 #     scripts/cve-images.txt, so new CVEs in unchanged images are found too.
 #
-# Called from the shared end-to-end flow (app-flow.yml) when a run on demo-baseline-v1 has passed its
-# test: once per component (artifact cve-<component>, github_alerts: false) and once for the GitHub
+# Stage 6 of the shared end-to-end flow (app-flow.yml), after Version: once per component (artifact cve-<component>, github_alerts: false) and once for the GitHub
 # alerts (artifact: ''); and from each app's security-to-linear every morning
 # (artifact: '', scan_baseline: true: a fresh scan of the baseline images and the alerts). The caller must grant
 #   permissions: { contents: read, security-events: read }
@@ -45,9 +44,11 @@ on:
         type: string
         default: KIS
       tools_ref:
-        description: Branch or SHA of demo-todo-items to run the scripts from
+        description: >-
+          Not used any more: the scripts are checked out from the same repository and commit as
+          this workflow. Kept so existing calls stay valid.
         type: string
-        default: main
+        default: ""
       apply:
         description: Change Linear; false only shows what would change (pull requests)
         type: boolean
@@ -67,11 +68,11 @@ jobs:
     name: Security issues in Linear
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the scripts
+      - name: Check out the scripts (same commit as this workflow)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: knadendla/demo-todo-items
-          ref: ${{ inputs.tools_ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: tools
           persist-credentials: false
       - name: Download the scan results
