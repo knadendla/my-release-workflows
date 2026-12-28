@@ -192,7 +192,6 @@ Both read Linear with the app's `LINEAR_API_KEY` secret.
 | `.github/scripts/components.txt`               | `<name> <source paths> <image> <blueprint input or ->` per component                                                     |
 | `.github/scripts/unit-tests.sh`                | `unit-tests.sh <component>`: the component's unit tests                                                                  |
 | `blueprints/<app>.yaml` (+ the files it loads) | the Torque blueprint                                                                                                     |
-| `.github/workflows/security-to-linear.yaml`    | the daily rescan of the `:baseline` images and GitHub alerts to Linear                                                   |
 
 App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_template`,
 `tag_style`, `shared_paths`, `shared_tag_from`, `shared_tag_input`, `build_context`,

@@ -12,8 +12,8 @@ name: Report security findings to Linear
 #     scripts/cve-images.txt, so new CVEs in unchanged images are found too.
 #
 # Stage 6 of the shared end-to-end flow (app-flow.yml), after Version: once per component (artifact cve-<component>, github_alerts: false) and once for the GitHub
-# alerts (artifact: ''); and from each app's security-to-linear every morning
-# (artifact: '', scan_baseline: true: a fresh scan of the baseline images and the alerts). The caller must grant
+# alerts (artifact: ''). With artifact: '' and scan_baseline: true it rescans an app's :baseline
+# images and reports its alerts (no app calls it that way at the moment). The caller must grant
 #   permissions: { contents: read, security-events: read }
 # and pass secrets LINEAR_API_KEY (without it nothing is sent to Linear) and, optionally,
 # SECURITY_ALERTS_TOKEN: a fine-grained token on the repo with read access to Dependabot alerts and
