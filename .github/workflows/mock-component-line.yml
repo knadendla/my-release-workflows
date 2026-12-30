@@ -1,0 +1,216 @@
+name: "Mock flow: component line"
+
+# One component's line of the mock app flow (mock-app-flow.yml calls it once per component, side by
+# side), end to end: 2. Unit tests -> 3. Build -> 4. CVE scan -> 5. Version -> 6. Report to Linear ->
+# 7. Launch -> 8. Gates -> 9. Finish -> 10. End environment -> 10. Summary. Each step waits only for
+# this component's step before it, so one component never waits for another. All lines start after
+# Start (1. Plan) and meet only at End.
+#
+# Nothing is built, deployed or released. 4 writes a mock scan report (scripts/mock-flow.py scan) and
+# 6 runs the real Linear sync into this component's own mock Linear (scripts/mock-flow.py sync), kept
+# in the Actions cache between runs and handed to the end of the flow as artifact mock-linear-<component>.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        type: string
+        required: true
+      component:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      line:
+        description: This line's number, so its mock Linear keys never collide with another line's
+        type: number
+        required: true
+      fixed_cves:
+        type: string
+        default: ""
+      reset_linear:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unit-tests:
+    name: 2. Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Unit tests (mock)
+        run: |
+          echo "mock: the unit tests of ${{ inputs.component }} pass (the real flow runs .github/scripts/unit-tests.sh)"
+
+  build:
+    name: 3. Build and store
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build and store (mock)
+        run: |
+          echo "mock: built ${{ inputs.component }}, pushed ghcr.io/knadendla/${{ inputs.app }}/${{ inputs.component }}:mock-${{ github.run_number }}"
+
+  scan:
+    name: 4. CVE scan
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Scan (mock report)
+        env:
+          APP: ${{ inputs.app }}
+          COMPONENT: ${{ inputs.component }}
+          FIXED: ${{ inputs.fixed_cves }}
+          RUN: ${{ github.run_number }}
+        run: |
+          python3 .flow-tools/scripts/mock-flow.py scan --app "$APP" --component "$COMPONENT" --build "$RUN" \
+            --fixed "$FIXED" --out reports | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the scan report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mock-cve-${{ inputs.component }}
+          path: reports
+          retention-days: 7
+
+  version:
+    name: 5. Version the image
+    needs: scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Version (mock)
+        run: |
+          echo "mock: tagged ghcr.io/knadendla/${{ inputs.app }}/${{ inputs.component }}:${{ inputs.version }}"
+
+  report:
+    name: 6. Report to Linear
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      STATE: ${{ github.workspace }}/mock-linear/${{ inputs.component }}.json
+    steps:
+      - name: Check out the flow scripts (same commit as this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .flow-tools
+          persist-credentials: false
+      - name: Download this component's scan report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mock-cve-${{ inputs.component }}
+          path: reports
+      - name: Restore this component's mock Linear from earlier runs
+        if: ${{ !inputs.reset_linear }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: mock-linear
+          key: mock-linear-${{ inputs.app }}-${{ inputs.component }}-${{ github.run_id }}
+          restore-keys: mock-linear-${{ inputs.app }}-${{ inputs.component }}-
+      - name: Sync to the mock Linear (the real sync, in memory)
+        env:
+          KEY_BASE: ${{ inputs.line }}00
+        run: |
+          set -o pipefail
+          mkdir -p mock-linear
+          python3 .flow-tools/scripts/mock-flow.py sync --reports reports --state "$STATE" --key-base "$KEY_BASE" \
+            | tee sync.txt
+      - name: Show this component's Linear issues
+        if: ${{ always() }}
+        run: |
+          {
+            echo "### 6. Report to Linear: ${{ inputs.component }} (mock Linear)"
+            echo ""
+            echo '```'
+            grep -v '^connected as' sync.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep this component's mock Linear for the next run
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: mock-linear
+          key: mock-linear-${{ inputs.app }}-${{ inputs.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Hand it to the end of the flow
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mock-linear-${{ inputs.component }}
+          path: mock-linear
+          retention-days: 7
+
+  launch:
+    name: 7. Launch
+    needs: report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Launch (mock)
+        run: |
+          echo "mock: Torque environment for ${{ inputs.component }} ${{ inputs.version }} at https://${{ inputs.component }}-mock-${{ github.run_number }}.example.invalid"
+
+  gates:
+    name: 8. Gates
+    needs: launch
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        gate: [unit tests, new CVEs, pass rate, open security issues]
+    steps:
+      - name: Gate (mock)
+        run: |
+          echo "mock: gate '${{ matrix.gate }}' passes for ${{ inputs.component }} (gates are mocked for now)"
+
+  finish:
+    name: 9. Finish
+    needs: gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Finish (mock)
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            echo "mock: ${{ inputs.component }} is ready to merge; nothing is merged"
+          else
+            echo "mock: release ${{ inputs.component }} ${{ inputs.version }}; nothing is released"
+          fi
+
+  end-environment:
+    name: 10. End environment
+    needs: [launch, gates, finish]
+    if: ${{ always() && needs.launch.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: End the environment (mock)
+        run: |
+          echo "mock: the ${{ inputs.component }} environment ended"
+
+  summary:
+    name: 10. Summary
+    needs: [unit-tests, build, scan, version, report, launch, gates, finish, end-environment]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: This component's line
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          {
+            echo "### ${{ inputs.component }}: its line, end to end"
+            echo ""
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"
