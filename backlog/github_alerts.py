@@ -102,13 +102,17 @@ def dependabot_stories(repo: str, alerts: list[dict]) -> list[dict]:
             pkg = a["dependency"]["package"]
             fix = (a["security_vulnerability"].get("first_patched_version") or {}).get("identifier") or ""
             p = pkgs.setdefault(pkg["name"], {"package": pkg["name"], "ecosystem": pkg["ecosystem"], "installed": "",
-                                              "upgrade_to": "", "severity": "UNKNOWN", "advisories": [], "alerts": []})
+                                              "upgrade_to": "", "severity": "UNKNOWN", "advisories": [], "alerts": [],
+                                              "by_cve": {}})
             if fix and (not p["upgrade_to"] or version_key(fix) > version_key(p["upgrade_to"])):
                 p["upgrade_to"] = fix
             p["severity"] = highest([p["severity"], severity(a["security_advisory"]["severity"])])
             adv = a["security_advisory"].get("cve_id") or a["security_advisory"]["ghsa_id"]
             if adv not in p["advisories"]:
                 p["advisories"].append(adv)
+            seen = p["by_cve"].get(adv) or {"severity": "UNKNOWN", "upgrade_to": "0"}
+            p["by_cve"][adv] = {"severity": highest([seen["severity"], severity(a["security_advisory"]["severity"])]),
+                                "upgrade_to": max([seen["upgrade_to"], fix or "0"], key=version_key)}
             p["alerts"].append(a["number"])
         # every CVE (or GHSA) ID, so Linear search finds this issue by any of them
         advisories = sorted({adv for p in pkgs.values() for adv in p["advisories"]})
@@ -153,8 +157,10 @@ Do not change behaviour.
 """ + footer(repo, component)
         stories.append({"id": sid, "source": "dependabot", "repo": repo, "component": component, "severity": sev,
                         "title": f"Fix vulnerable dependencies in {manifest}", "markdown": md,
-                        "packages_to_fix": [{"package": p["package"], "installed": p["installed"] or "0",
-                                             "upgrade_to": p["upgrade_to"] or "0"} for p in rows]})
+                        "packages_to_fix": [{"package": p["package"], "type": p["ecosystem"],
+                                             "installed": p["installed"] or "0", "upgrade_to": p["upgrade_to"] or "0",
+                                             "severity": p["severity"], "cves": sorted(p["advisories"]), "by_cve": p["by_cve"]}
+                                            for p in rows]})
     return stories
 
 

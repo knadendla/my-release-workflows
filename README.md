@@ -5,7 +5,7 @@ The backlog for the Devin engineering evaluation lives in **Linear**
 works them from there.
 
 This repo keeps the security issues in Linear up to date: everything found in the app repos becomes
-an issue in the repo's Linear project, is updated as findings change, and is closed when they are gone.
+an issue in the repo's Linear project, is updated as findings change, and is labelled `fixed-in-scan` when they are gone (closing it is left to your own automation).
 
 | Found by | Linear issue |
 |---|---|
@@ -48,7 +48,8 @@ labels:
 | `severity-critical`, `severity-high`, ... | highest CVE severity (CVE issues; also set as priority) |
 | `cve-scan` | created and kept up to date by the sync; don't edit by hand |
 | `container-scan`, `dependabot`, `code-scanning`, `secret-scanning` | what found it |
-| `closed-by-cve-scan` | closed by the scan because a rescan found no fixable CVEs left |
+| `fixed-in-scan` | a rescan no longer finds it; the sync never closes issues, your own automation does |
+| `closed-by-cve-scan` | closed by an earlier version of the sync, which closed issues itself |
 | `needs-cloud-env` | cannot run on Docker Desktop; use the EKS test environment |
 
 Write new QA, feature, modernization, SRE and SEC stories directly in Linear in the repo's
@@ -61,10 +62,16 @@ scans every image in `scripts/cve-images.txt` with Trivy, then:
 
 - an image with fixable CVEs gets one issue, `CVE-<APP>-<COMPONENT>`, in its repo's project:
   "critical and high" if it has those, otherwise "lower-severity"
-- the issue is updated when its CVEs change, closed with a comment when a rescan finds none left,
-  and reopened if they come back
+- the issue is updated when its CVEs change, labelled `fixed-in-scan` with a comment when a rescan finds none left (never closed),
+  and commented on (label taken off) if they come back; the sync never closes or reopens issues
 - it relates to the other issues on the same service, and is blocked by the MOD issue when the
   fix needs a major Spring Boot or Node.js upgrade
+- it gets one sub-issue per CVE, `<CVE>: Upgrade <package> to <version> in <component>`, under the
+  `CVE-<APP>-<COMPONENT>` task (critical and high only, when it has any; at most 50), labelled
+  `cve-scan-subtask` and `module-<component>`. Search Linear for a CVE ID to find it in every app and module. A sub-issue gets a comment and `fixed-in-scan`
+  when a rescan no longer finds its CVE. Dependabot issues get them too. Each sub-issue keeps a
+  **Builds** section (first found, last seen, how many builds found it), updated quietly every
+  build, and gets a comment only when its CVE is new, fixed or back
 - an image that fails to scan leaves its issue as it is
 
 ### From the app repos
@@ -95,6 +102,7 @@ scripts/cve-scan.sh                     # -> .cve-work/<repo>/reports/<component
 scripts/linear-sync.py                  # dry run: what would change in Linear
 scripts/linear-sync.py --apply          # do it
 scripts/linear-sync.py --reports /nonexistent --github-alerts   # only GitHub's alerts, dry run
+scripts/mock-flow.py                    # simulate 4 builds into an in-memory Linear: no build, no account
 python3 -m unittest discover -s tests   # offline tests
 ```
 
@@ -104,10 +112,9 @@ python3 -m unittest discover -s tests   # offline tests
 2. **In Progress / In Review**: put the issue key (e.g. `KIS-88`) in the branch name or PR title;
    Linear's GitHub integration moves the issue and links the PR.
 3. **Fixed**: the PR is merged into `demo-baseline-v1`; the pipeline builds, scans and releases.
-4. **Closed**: the scan no longer finds it, so the issue is closed with a comment. Done means gone
-   from baseline: an issue marked Done while the scan still finds it is reopened with a comment
-   listing what is left. To accept a risk instead of fixing it, set the issue to **Canceled**; it
-   is then left alone.
+4. **Fixed in scan**: the scan no longer finds it, so the sync comments and adds `fixed-in-scan`.
+   The sync only creates and records: it never closes or reopens an issue. Your own automation
+   does. If the findings come back, the sync comments and takes `fixed-in-scan` off.
 
 Closed issues are archived after 1 month (team setting), which keeps the workspace well under the
 free plan's 250 issues.

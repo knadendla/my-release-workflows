@@ -1,0 +1,45 @@
+name: Mock flow to Linear
+
+# End-to-end simulation of the security flow into Linear, with no build, no scan, no GitHub alerts and no
+# Linear account: scripts/mock-flow.py runs the real scripts/linear-sync.py through four mock builds
+# (new findings, some fixed, the same build again, one back) against an in-memory Linear, and shows the
+# tasks and sub-tasks it records. Fails if the sync changed any issue's state: it only creates and records.
+#
+# Needs no secrets. Runs from the Actions tab, and on pull requests that change the sync.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - scripts/linear-sync.py
+      - scripts/mock-flow.py
+      - backlog/**
+      - tests/fixtures/**
+      - .github/workflows/mock-flow.yml
+
+permissions:
+  contents: read
+
+jobs:
+  mock:
+    name: Simulate four builds into Linear
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Run the mock flow
+        run: |
+          set -o pipefail
+          python3 scripts/mock-flow.py | tee mock-flow.txt
+      - name: Show the Linear board
+        if: always()
+        run: |
+          {
+            echo "### Mock flow to Linear"
+            echo ""
+            echo "Four mock builds through the real Linear sync, into an in-memory Linear. The board they leave:"
+            echo ""
+            echo '```'
+            sed -n '/^LINEAR AFTER/,$p' mock-flow.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
