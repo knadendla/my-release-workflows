@@ -224,3 +224,18 @@ it is merged to `main`: keep `main` releasable, and keep `app-flow.yml`'s inputs
 (add inputs with defaults; do not rename or remove them while an app passes them).
 Jobs show in the app as `Flow / <stage> / <job>`, so the required status check for merging is
 `Flow / 9. Finish: merge / ready to merge`.
+
+## Mock app flow
+
+`.github/workflows/mock-app-flow.yml` is a mock of this flow: the same stages in the same order, one
+job per component, but nothing is built, scanned, deployed, merged or released, and nothing is written
+to Linear. Two stages do something: **4. CVE scan** writes a mock scan report per component (the sample
+CVEs from `tests/fixtures/report-cart.json`, minus any given in `fixed_cves`), and **6. Report to
+Linear** runs the real `linear-sync.py` into an in-memory Linear (`scripts/mock-flow.py sync`), kept in
+the Actions cache between runs, so each run updates what the last one created. The board is in the
+run's summary. Gates are mocked as passing.
+
+An app calls it from its own `mock-end-to-end-app-flow.yaml` (run from the Actions tab); it also runs
+here from the Actions tab for any app. To see the whole record: run it once (everything is new), again
+with `fixed_cves: CVE-2026-118028` (recorded as fixed), and again without (recorded as back);
+`reset_linear` starts over.
