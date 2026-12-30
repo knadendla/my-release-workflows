@@ -15,9 +15,19 @@ reports (from tests/fixtures/report-cart.json) and mock GitHub alerts, build aft
 
 Shows every task and sub-task the sync records, with project, labels, state and comments, then a
 view of one CVE across apps and modules. It checks that the sync never changed an issue's state.
+
+The mock app flow (.github/workflows/mock-app-flow.yml) uses two more commands, one per stage:
+
+  scripts/mock-flow.py scan --app A --component C --build N [--fixed "CVE-1 CVE-2"] --out DIR
+      stage 4: a mock scan report for one component (the sample CVEs, minus the fixed ones)
+  scripts/mock-flow.py sync --reports DIR --state linear.json
+      stage 6: one real sync into the in-memory Linear, kept in linear.json between runs
 """
 import argparse
+import contextlib
 import copy
+import datetime
+import io
 import importlib.util
 import json
 import pathlib
@@ -81,6 +91,16 @@ class FakeLinear:
         self.projects = projects
         self.state_changes: list[str] = []
         self.log: list[str] = []
+
+    def save(self, path: pathlib.Path) -> None:
+        path.write_text(json.dumps({"projects": self.projects, "issues": self.issues}, indent=1))
+
+    @classmethod
+    def load(cls, path: pathlib.Path, projects: list[str]) -> "FakeLinear":
+        linear = cls(projects)
+        if path.is_file():
+            linear.issues = json.loads(path.read_text())["issues"]
+        return linear
 
     def __call__(self, key: str) -> "FakeLinear":  # stands in for the Linear class
         return self
@@ -167,7 +187,6 @@ def run(quiet: bool = False) -> FakeLinear:
             if not quiet:
                 print(f"\n{'=' * 100}\n{name.upper()}  {day}  {what}\n{'=' * 100}")
             if quiet:
-                import contextlib, io
                 with contextlib.redirect_stdout(io.StringIO()):
                     sync.main()
             else:
@@ -178,9 +197,9 @@ def run(quiet: bool = False) -> FakeLinear:
     return linear
 
 
-def board(linear: FakeLinear) -> None:
+def board(linear: FakeLinear, after: str = "4 BUILDS") -> None:
     issues = linear.issues
-    print(f"\n{'=' * 100}\nLINEAR AFTER 4 BUILDS: {len(issues)} issues "
+    print(f"\n{'=' * 100}\nLINEAR AFTER {after}: {len(issues)} issues "
           f"({sum(1 for i in issues.values() if not i['parent'])} tasks, "
           f"{sum(1 for i in issues.values() if i['parent'])} sub-tasks)\n{'=' * 100}")
     for project in sorted({i["project"] for i in issues.values()}):
@@ -210,10 +229,58 @@ def view(linear: FakeLinear, cve_id: str) -> None:
             print(f"  {s['project']:26} {module:20} {s['key']:7} {fixed:14} parent {linear.issues[s['parent']]['key']}")
 
 
+def scan(args) -> None:
+    """Stage 4 of the mock app flow: one component's mock scan report, as linear-sync.py reads them."""
+    fixed = set((args.fixed or "").replace(",", " ").split())
+    r = image(args.app, args.component, args.build, datetime.date.today().isoformat())
+    r["vulnerabilities"] = [v for v in r["vulnerabilities"] if v["id"] not in fixed]
+    out = pathlib.Path(args.out) / args.app / "reports" / args.component / "report.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(r, indent=1))
+    found = sorted({v["id"] for v in r["vulnerabilities"] if v["fixed"]})
+    print(f"mock scan of {args.component} ({r['image']}): {len(found)} fixable CVEs"
+          + (f", fixed: {', '.join(sorted(fixed))}" if fixed else ""))
+
+
+def sync(args) -> None:
+    """Stage 6 of the mock app flow: one real sync into the in-memory Linear kept in --state."""
+    mod = load_sync()
+    state = pathlib.Path(args.state)
+    linear = FakeLinear.load(state, mod.PROJECTS)
+    mod.Linear, mod.load_settings = linear, lambda: {"key": "mock", "team": None}
+    for repo in cve.APPS:
+        cve._TREES[repo] = []
+    before = {k: len(i["comments"]) for k, i in linear.issues.items()}
+    sys.argv = ["linear-sync.py", "--apply", "--reports", args.reports]
+    mod.main()
+    print("\nComments this run:")
+    for k, i in linear.issues.items():
+        for c in i["comments"][before.get(k, 0):]:
+            print(f"  {i['key']}: {c.splitlines()[0][:110]}")
+    linear.save(state)
+    board(linear, "THIS RUN")
+    print(f"\nstate changes made by the sync: {linear.state_changes or 'none (it only creates and records)'}")
+    if linear.state_changes:
+        sys.exit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--quiet", action="store_true", help="only the board the builds leave")
-    linear = run(ap.parse_args().quiet)
+    cmd = ap.add_subparsers(dest="cmd")
+    s = cmd.add_parser("scan", help="stage 4: a mock scan report for one component")
+    s.add_argument("--app", required=True, choices=list(cve.APPS))
+    s.add_argument("--component", required=True)
+    s.add_argument("--build", type=int, required=True, help="build number: a new one is a new image digest")
+    s.add_argument("--fixed", default="", help="CVE IDs to leave out, as if fixed (space or comma separated)")
+    s.add_argument("--out", required=True)
+    y = cmd.add_parser("sync", help="stage 6: one sync into the in-memory Linear")
+    y.add_argument("--reports", required=True)
+    y.add_argument("--state", required=True, help="JSON file holding the in-memory Linear between runs")
+    args = ap.parse_args()
+    if args.cmd:
+        return scan(args) if args.cmd == "scan" else sync(args)
+    linear = run(args.quiet)
     board(linear)
     view(linear, next(v["id"] for v in FIXTURE["vulnerabilities"] if v["package"] == TOMCAT and v["fixed"]))
     print(f"\nstate changes made by the sync: {linear.state_changes or 'none (it only creates and records)'}")
