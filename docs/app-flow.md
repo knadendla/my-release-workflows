@@ -157,7 +157,8 @@ gates:
 new, on pull requests and on the baseline branch, while what Linear already tracks is worked off.
 Everything found is recorded in Linear (Report to Linear), and every scan that changes an issue's
 findings adds a comment listing the CVEs that are **new**, **fixed** and **still open**, so each
-issue keeps the history of its CVEs until the scan finds none left and closes it.
+issue keeps the history of its CVEs until the scan finds none left and labels it `fixed-in-scan`
+(closing it is left to your own automation).
 
 An app without a gates file gets gates from its older settings (`MIN_PASS_RATE`,
 `CVE_FAIL_SEVERITY`/`CVE_FAIL_MODE`, `LINEAR_MAX_OPEN`, `EXTRA_TESTS_COMMAND`).

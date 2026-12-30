@@ -107,20 +107,77 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(sync.content_hash("t", ["a"], d), sync.content_hash("t", ["a"], reformatted))
         self.assertNotEqual(sync.content_hash("t", ["a"], d), sync.content_hash("t", ["a"], d.replace("7.0.9", "7.1.0")))
 
-    def test_close_only_when_rescanned_clean(self):
+    def test_marked_fixed_only_when_rescanned_clean_and_never_closed(self):
         open_issue = {self.sid: issue("KIS-2", ["cve-scan"])}
-        self.assertEqual(self.kinds([], {self.sid}, open_issue), [("close", self.sid)])
+        self.assertEqual(self.kinds([], {self.sid}, open_issue), [("fixed", self.sid)])
         self.assertEqual(self.kinds([], set(), open_issue), [])  # image failed to scan: leave it
+        marked = {self.sid: dict(issue("KIS-2", ["cve-scan", "fixed-in-scan"]), fixed=True)}
+        self.assertEqual(self.kinds([], {self.sid}, marked), [])  # recorded once
+        done = {self.sid: issue("KIS-2", ["cve-scan"], done=True)}  # closed by your automation first
+        self.assertEqual(self.kinds([], {self.sid}, done), [("fixed", self.sid)])
+        self.assertNotIn("close", [k for k, _ in self.kinds([], {self.sid}, open_issue)])
 
-    def test_done_is_reopened_while_still_found_but_canceled_is_not(self):
+    def test_state_is_never_changed_only_recorded(self):
         h = sync.wanted_hash(self.s)
-        by_sync = issue("KIS-2", ["cve-scan"], done=True, closed_by_sync=True, hash=h)
-        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: by_sync}), [("reopen", self.sid)])
-        by_person = issue("KIS-2", ["cve-scan"], done=True, hash=h)
-        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: by_person}), [("reopen", self.sid)])
-        canceled = dict(issue("KIS-2", ["cve-scan"], done=True, hash=h), canceled=True)
-        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: canceled}), [])
+        done = issue("KIS-2", ["cve-scan"], done=True, hash=h)  # still found, but Done: left Done
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: done}), [])
+        back = dict(issue("KIS-2", ["cve-scan", "fixed-in-scan"], done=True, hash=h), fixed=True)
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: back}), [("back", self.sid)])
         self.assertIn("in the branch name or the PR title", self.s["markdown"])
+
+    def test_one_subtask_per_cve_titled_by_the_cve_alone(self):
+        subs = sync.subtasks(self.s)
+        self.assertEqual(len({c["cve"] for c in subs}), len(subs))
+        self.assertTrue(all(c["parent"] == self.sid and c["severity"] in ("CRITICAL", "HIGH") for c in subs))
+        tomcat = next(c for c in subs if "tomcat-embed-core" in c["title"])
+        self.assertRegex(tomcat["cve"], r"^CVE-\d{4}-\d+$")
+        self.assertEqual(sync.title(tomcat), f"{tomcat['cve']}: Upgrade tomcat-embed-core to 10.1.62 in cart")
+        self.assertIn("`org.apache.tomcat.embed:tomcat-embed-core`", tomcat["markdown"])
+        self.assertEqual(sync.labels(tomcat), ["cve-scan-subtask", "module-cart", "retail-store-sample-app",
+                                               "severity-critical"])  # a view groups by app and module
+        self.assertNotIn("cve-scan", sync.labels(tomcat))  # the Linear gates count parents only
+        self.assertIsNone(sync.tracked_ids(tomcat["markdown"]))  # not read as an ID list by the CVE gate
+
+    def test_subtask_found_again_by_parent_and_cve(self):
+        sub = sync.subtasks(self.s)[0]
+        linear = dict(issue("KIS-9", ["cve-scan-subtask"], title=sync.title(sub), hash=sync.wanted_hash(sub)),
+                      parent=self.sid)
+        other_app = dict(linear, key="KIS-10", parent="CVE-BOUTIQUE-CART")  # same CVE, another task
+        subs = sync.existing_subtasks([linear, other_app])
+        self.assertIs(subs[sub["id"]], linear)
+        self.assertEqual(sync.plan([sub], {sub["id"]}, subs), [])  # unchanged: no duplicate, no update
+
+    def test_subtask_records_first_found_last_seen_and_build_count(self):
+        sub = sync.subtasks(self.s)[0]
+        b1 = sync.with_history(sub, None)
+        self.assertIn("**First found:** 2026-12-25, image", b1["markdown"])
+        self.assertIn("**Seen in:** 1 build\n", b1["markdown"])
+        same_build = sync.with_history(sub, {"description": b1["markdown"]})
+        self.assertEqual(same_build["markdown"], b1["markdown"])  # rerun of one build: no update
+        later = dict(self.s, digest="sha256:9f3e00000000000000", scanned_at="2026-12-29T10:00:00Z")
+        b2 = sync.with_history(sync.subtasks(later)[0], {"description": b1["markdown"].replace("**", "")})
+        self.assertIn("**First found:** 2026-12-25, image", b2["markdown"])  # kept, even as Linear reformats it
+        self.assertIn("**Last seen:** 2026-12-29, image", b2["markdown"])
+        self.assertIn("**Seen in:** 2 builds", b2["markdown"])
+        old = dict(issue("KIS-9", ["cve-scan-subtask"], hash=sync.wanted_hash(b1)), description=b1["markdown"])
+        self.assertEqual([a[0] for a in sync.plan([b2], {b2["id"]}, {b2["id"]: old})], ["update"])
+
+    def test_subtask_marked_fixed_when_its_cve_is_gone_not_when_unscanned(self):
+        sub = sync.subtasks(self.s)[0]
+        fixed = cve.story(report(vulnerabilities=[v for v in REPORT["vulnerabilities"] if v["id"] != sub["cve"]]))
+        subs = {sub["id"]: issue("KIS-9", ["cve-scan-subtask"])}
+        self.assertEqual(sync.gone_subtasks([fixed], {self.sid}, subs), {sub["id"]})
+        self.assertEqual(sync.gone_subtasks([self.s], {self.sid}, subs), set())  # still there
+        self.assertEqual(sync.gone_subtasks([], set(), subs), set())  # image failed to scan: leave it
+        self.assertEqual(sync.gone_subtasks([], {self.sid}, subs), {sub["id"]})  # parent clean: close with it
+
+    def test_dependabot_subtasks_one_per_advisory(self):
+        (s,) = github_alerts.stories("retail-store-sample-app", "dependabot", [
+            dependabot(1, "src/checkout/yarn.lock", "tar", "high", "7.5.4", "CVE-1"),
+            dependabot(2, "src/checkout/yarn.lock", "tar", "medium", "8.0.2", "CVE-2"),
+            dependabot(3, "src/checkout/yarn.lock", "aws-sdk", "low", None, "CVE-3")])
+        (c,) = sync.subtasks(s)  # high only; CVE-2 (medium) and CVE-3 (no fix) stay in the parent
+        self.assertEqual((sync.title(c), c["severity"]), ("CVE-1: Upgrade tar to 7.5.4 in checkout", "HIGH"))
 
     def test_links_same_repo_only_and_major_upgrade_blocks(self):
         repo = "retail-store-sample-app"
@@ -135,6 +192,24 @@ class SyncTest(unittest.TestCase):
         everything[0]["relations"] = [("related", "KIS-3")]
         everything[1]["relations"] = [("blocks", "KIS-2")]
         self.assertEqual(sync.wanted_links([self.s], everything) - sync.existing_links(everything), set())
+
+class MockFlowTest(unittest.TestCase):
+    def test_four_mock_builds_only_create_and_record(self):
+        spec = importlib.util.spec_from_file_location("mock_flow", ROOT / "scripts" / "mock-flow.py")
+        mock = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mock)
+        alerts_fetch = github_alerts.fetch
+        try:
+            linear = mock.run(quiet=True)
+        finally:
+            github_alerts.fetch = alerts_fetch
+        issues = list(linear.issues.values())
+        self.assertEqual(linear.state_changes, [])
+        self.assertEqual((sum(not i["parent"] for i in issues), sum(bool(i["parent"]) for i in issues)), (7, 15))
+        self.assertEqual(len({(i["parent"], i["title"].split(":")[0]) for i in issues}), len(issues))  # no duplicates
+        cart_tomcat = next(i for i in issues if i["title"].startswith("CVE-2026-118028: ") and "module-cart" in i["labels"])
+        self.assertEqual([c.split(" is ")[1].split(" in build")[0] for c in cart_tomcat["comments"]], ["new", "fixed", "back"])
+        self.assertIn("**Seen in:** 2 builds", cart_tomcat["description"])
 
 
 if __name__ == "__main__":

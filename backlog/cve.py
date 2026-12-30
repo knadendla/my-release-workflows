@@ -155,13 +155,16 @@ def packages_to_fix(vulns: list[dict]) -> list[dict]:
         target = closest_fix(v["installed"], v["fixed"])
         p = plan.setdefault((v["package"], v["installed"], v["type"]), {
             "package": v["package"], "type": v["type"], "installed": v["installed"],
-            "upgrade_to": target, "severity": v["severity"], "cves": []})
+            "upgrade_to": target, "severity": v["severity"], "cves": [], "by_cve": {}})
         if version_key(target) > version_key(p["upgrade_to"]):
             p["upgrade_to"] = target
         if SEVERITY_RANK.get(v["severity"], 9) < SEVERITY_RANK.get(p["severity"], 9):
             p["severity"] = v["severity"]
         if v["id"] not in p["cves"]:
             p["cves"].append(v["id"])
+        seen = p["by_cve"].get(v["id"])  # each CVE's own severity and fixed version, for its sub-issue
+        if not seen or version_key(target) > version_key(seen["upgrade_to"]):
+            p["by_cve"][v["id"]] = {"severity": v["severity"], "upgrade_to": target}
     return sorted(plan.values(), key=lambda p: (SEVERITY_RANK.get(p["severity"], 9), p["package"]))
 
 
