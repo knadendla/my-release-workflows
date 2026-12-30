@@ -10,7 +10,10 @@ name: Mock app flow
 #                           fixed_cves), 5. Version, 6. Report to Linear (the real Linear sync into that
 #                           component's mock Linear, kept in the Actions cache between runs), 7. Launch,
 #                           8. Gates, 9. Finish, 10. End environment and Summary
-#   End                     once, when every line is done: one Linear board for all of them
+#   End                     once, when every line is done: a picture of the run with one lane per
+#                           component, left to right, and one Linear board for all of them
+#
+# A calling workflow grants contents: read and actions: read (End reads the run's jobs for the picture).
 #
 # Apps call it from their own mock-end-to-end-app-flow.yaml; it also runs from the Actions tab here,
 # and on pull requests that change it (for the retail app).
@@ -127,6 +130,9 @@ jobs:
     needs: [plan, line]  # the only place the component lines meet
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # read this run's jobs for the picture of the lanes
     steps:
       - name: Check out the flow scripts (same commit as this workflow)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +147,22 @@ jobs:
           pattern: mock-linear-*
           path: mock-linear
           merge-multiple: true
+      - name: Picture of the run, one lane per component, left to right
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          if gh api --paginate --slurp "$jobs" > jobs.json; then
+            {
+              echo "### Mock app flow: $APP, one lane per component"
+              echo ""
+              echo '```mermaid'
+              python3 .flow-tools/scripts/mock-flow.py lanes --jobs jobs.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::cannot read this run's jobs for the picture: the calling workflow must grant actions: read"
+          fi
       - name: Summary
         env:
           RESULTS: ${{ toJSON(needs) }}

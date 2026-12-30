@@ -242,7 +242,8 @@ merged or released, and nothing is written to Linear: **4. CVE scan** writes a m
 sample CVEs from `tests/fixtures/report-cart.json`, minus any given in `fixed_cves`), and **6. Report
 to Linear** runs the real `linear-sync.py` into that component's own in-memory Linear
 (`scripts/mock-flow.py sync`), kept in the Actions cache between runs, so each run updates what the
-last one created. End shows all the lines' Linear issues as one board. Gates are mocked
+last one created. End's summary draws the run as a picture, one lane per component from left to right with each
+stage's result and time, and shows all the lines' Linear issues as one board. Gates are mocked
 as passing.
 
 An app calls it from its own `mock-end-to-end-app-flow.yaml` (run from the Actions tab); it also runs

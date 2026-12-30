@@ -24,6 +24,9 @@ The mock app flow (.github/workflows/mock-app-flow.yml) uses two more commands, 
       stage 6: one real sync into the in-memory Linear, kept in linear.json between runs
   scripts/mock-flow.py board --states DIR
       the end of the flow: one board from every component line's mock Linear
+  scripts/mock-flow.py lanes --jobs jobs.json
+      the end of the flow: a Mermaid picture of the run, one lane per component, left to right
+      (jobs.json: the run's jobs, from gh api repos/OWNER/REPO/actions/runs/ID/jobs)
 """
 import argparse
 import contextlib
@@ -276,6 +279,52 @@ def merged_board(args) -> None:
     view(linear, next(v["id"] for v in FIXTURE["vulnerabilities"] if v["package"] == TOMCAT and v["fixed"]))
 
 
+ICON = {"success": "✅", "failure": "❌", "cancelled": "⛔", "skipped": "⏭️"}
+
+
+def seconds(job: dict) -> int:
+    if not (job.get("started_at") and job.get("completed_at")):
+        return 0
+    start, end = (datetime.datetime.fromisoformat(job[k].replace("Z", "+00:00")) for k in ("started_at", "completed_at"))
+    return int((end - start).total_seconds())
+
+
+def lanes(jobs: list[dict]) -> str:
+    """A Mermaid flowchart of a mock app flow run: Start, one lane per component left to right, End."""
+    line = __import__("re").compile(r"^Component line \((.+?)\) / (\d+)\. ([^(]+?)(?: \((.+)\))?$")
+    stages: dict[str, dict[str, list[dict]]] = {}
+    ends = {}
+    for j in jobs:
+        m = line.match(j["name"])
+        if m:
+            comp, num, title = m.group(1), m.group(2), m.group(3).strip()
+            stages.setdefault(comp, {}).setdefault(f"{num}. {title}", []).append(j)
+        elif j["name"].startswith(("Start", "End")):
+            ends[j["name"].split()[0]] = j
+    def label(name: str, js: list[dict]) -> str:
+        results = [j.get("conclusion") or j.get("status") for j in js]
+        icon = ICON.get(results[0], "⏳") if len(set(results)) == 1 else "❌" if "failure" in results else "⏳"
+        many = f" {results.count('success')}/{len(js)}" if len(js) > 1 else ""
+        return f'"{name}{many}<br/>{icon} {max(seconds(j) for j in js)}s"'
+    out = ["flowchart LR"]
+    start, end = ends.get("Start"), ends.get("End")
+    out.append(f"  start([{label('Start: 1. Plan', [start]) if start else 'Start'}])")
+    out.append(f"  finish([{label('End', [end]) if end and end.get('conclusion') else chr(34) + 'End' + chr(34)}])")
+    for n, comp in enumerate(sorted(stages)):
+        ordered = sorted(stages[comp].items(), key=lambda kv: (int(kv[0].split(".")[0]), kv[0]))
+        out.append(f'  subgraph lane{n}["{comp}"]')
+        out.append("    direction LR")
+        ids = []
+        for k, (name, js) in enumerate(ordered):
+            ids.append(f"c{n}s{k}")
+            out.append(f"    {ids[-1]}[{label(name, js)}]")
+        out.append("    " + " --> ".join(ids))
+        out.append("  end")
+        out.append(f"  start --> {ids[0]}")
+        out.append(f"  {ids[-1]} --> finish")
+    return "\n".join(out)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--quiet", action="store_true", help="only the board the builds leave")
@@ -292,7 +341,14 @@ def main() -> None:
     y.add_argument("--key-base", type=int, default=0, help="first issue key minus one (KIS-<base+1>)")
     b = cmd.add_parser("board", help="the end of the flow: one board from every component line's mock Linear")
     b.add_argument("--states", required=True, help="folder of the lines' JSON files")
+    la = cmd.add_parser("lanes", help="the end of the flow: a Mermaid picture of the run, one lane per component")
+    la.add_argument("--jobs", required=True, help="the run's jobs as JSON (a list, or GitHub's {jobs: [...]})")
     args = ap.parse_args()
+    if args.cmd == "lanes":
+        data = json.loads(pathlib.Path(args.jobs).read_text())
+        pages = data if isinstance(data, list) and data and "jobs" in data[0] else [data]
+        jobs = [j for page in pages for j in (page["jobs"] if isinstance(page, dict) else page)]
+        return print(lanes(jobs))
     if args.cmd == "board":
         return merged_board(args)
     if args.cmd:
