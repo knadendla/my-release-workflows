@@ -1,9 +1,10 @@
 name: "Mock flow: component line"
 
 # One component's line of the mock app flow (mock-app-flow.yml calls it once per component, side by
-# side): 2. Unit tests -> 3. Build -> 4. CVE scan -> 5. Version -> 6. Report to Linear, each step
-# waiting only for this component's step before it, so one component never waits for another. All
-# lines start after 1. Plan and meet again at 7. Launch.
+# side), end to end: 2. Unit tests -> 3. Build -> 4. CVE scan -> 5. Version -> 6. Report to Linear ->
+# 7. Launch -> 8. Gates -> 9. Finish -> 10. End environment -> 10. Summary. Each step waits only for
+# this component's step before it, so one component never waits for another. All lines start after
+# Start (1. Plan) and meet only at End.
 #
 # Nothing is built, deployed or released. 4 writes a mock scan report (scripts/mock-flow.py scan) and
 # 6 runs the real Linear sync into this component's own mock Linear (scripts/mock-flow.py sync), kept
@@ -149,3 +150,67 @@ jobs:
           name: mock-linear-${{ inputs.component }}
           path: mock-linear
           retention-days: 7
+
+  launch:
+    name: 7. Launch
+    needs: report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Launch (mock)
+        run: |
+          echo "mock: Torque environment for ${{ inputs.component }} ${{ inputs.version }} at https://${{ inputs.component }}-mock-${{ github.run_number }}.example.invalid"
+
+  gates:
+    name: 8. Gates
+    needs: launch
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        gate: [unit tests, new CVEs, pass rate, open security issues]
+    steps:
+      - name: Gate (mock)
+        run: |
+          echo "mock: gate '${{ matrix.gate }}' passes for ${{ inputs.component }} (gates are mocked for now)"
+
+  finish:
+    name: 9. Finish
+    needs: gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Finish (mock)
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            echo "mock: ${{ inputs.component }} is ready to merge; nothing is merged"
+          else
+            echo "mock: release ${{ inputs.component }} ${{ inputs.version }}; nothing is released"
+          fi
+
+  end-environment:
+    name: 10. End environment
+    needs: [launch, gates, finish]
+    if: ${{ always() && needs.launch.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: End the environment (mock)
+        run: |
+          echo "mock: the ${{ inputs.component }} environment ended"
+
+  summary:
+    name: 10. Summary
+    needs: [unit-tests, build, scan, version, report, launch, gates, finish, end-environment]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: This component's line
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          {
+            echo "### ${{ inputs.component }}: its line, end to end"
+            echo ""
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"

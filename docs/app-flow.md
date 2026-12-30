@@ -228,12 +228,12 @@ Jobs show in the app as `Flow / <stage> / <job>`, so the required status check f
 ## Mock app flow
 
 `.github/workflows/mock-app-flow.yml` is a mock of this flow in which every component is its own
-independent line, end to end. All lines start after **1. Plan** and meet again at **7. Launch**:
+independent line, end to end. There is one start and one end; the lines meet nowhere else:
 
 ```
-1. Plan ─┬─ ui:       2. Unit tests → 3. Build → 4. CVE scan → 5. Version → 6. Report to Linear ─┬─ 7. Launch → 8. Gates → 9. Finish → 10. End, summary
-         ├─ cart:     2 → 3 → 4 → 5 → 6 ─────────────────────────────────────────────────────────┤
-         └─ …                                                                                     ┘
+Start (1. Plan) ─┬─ ui:    2. Unit tests → 3. Build → 4. CVE scan → 5. Version → 6. Report to Linear → 7. Launch → 8. Gates → 9. Finish → 10. Summary ─┬─ End
+                 ├─ cart:  2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 ─────────────────────────────────────────────────────────────────────────────────────┤
+                 └─ …                                                                                                                                 ┘
 ```
 
 A line is `mock-component-line.yml`, called once per component; each step waits only for the step
@@ -242,7 +242,7 @@ merged or released, and nothing is written to Linear: **4. CVE scan** writes a m
 sample CVEs from `tests/fixtures/report-cart.json`, minus any given in `fixed_cves`), and **6. Report
 to Linear** runs the real `linear-sync.py` into that component's own in-memory Linear
 (`scripts/mock-flow.py sync`), kept in the Actions cache between runs, so each run updates what the
-last one created. The flow summary shows all the lines' Linear issues as one board. Gates are mocked
+last one created. End shows all the lines' Linear issues as one board. Gates are mocked
 as passing.
 
 An app calls it from its own `mock-end-to-end-app-flow.yaml` (run from the Actions tab); it also runs

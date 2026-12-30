@@ -4,12 +4,13 @@ name: Mock app flow
 # parallel lines per component, but nothing real is built, scanned, deployed, merged or released, and
 # nothing is written to Linear. Every stage says what the real one would do, except two:
 #
-#   1. Plan                 once: every component
-#   2-6. Component lines    one independent line per component (mock-component-line.yml): unit tests,
-#                           build, CVE scan (a mock report: the sample CVEs minus fixed_cves), version,
-#                           and Report to Linear (the real Linear sync into that component's mock
-#                           Linear, kept in the Actions cache between runs)
-#   7-10. Launch .. summary once, when every line is done; the summary shows one Linear board
+#   Start (1. Plan)         once: every component
+#   Component lines         one independent line per component, end to end (mock-component-line.yml):
+#                           2. Unit tests, 3. Build, 4. CVE scan (a mock report: the sample CVEs minus
+#                           fixed_cves), 5. Version, 6. Report to Linear (the real Linear sync into that
+#                           component's mock Linear, kept in the Actions cache between runs), 7. Launch,
+#                           8. Gates, 9. Finish, 10. End environment and Summary
+#   End                     once, when every line is done: one Linear board for all of them
 #
 # Apps call it from their own mock-end-to-end-app-flow.yaml; it also runs from the Actions tab here,
 # and on pull requests that change it (for the retail app).
@@ -65,7 +66,7 @@ defaults:
 
 jobs:
   plan:
-    name: 1. Plan
+    name: Start (1. Plan)
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -105,8 +106,8 @@ jobs:
 
   line:
     name: Component line (${{ matrix.component }})
-    # 2. Unit tests -> 3. Build -> 4. CVE scan -> 5. Version -> 6. Report to Linear, one independent
-    # line per component (mock-component-line.yml): a component never waits for another's step.
+    # 2. Unit tests -> ... -> 10. Summary, one independent line per component, end to end
+    # (mock-component-line.yml): a component never waits for another's step.
     needs: plan
     strategy:
       fail-fast: false
@@ -121,56 +122,9 @@ jobs:
       fixed_cves: ${{ inputs.fixed_cves }}
       reset_linear: ${{ inputs.reset_linear || false }}
 
-  launch:
-    name: 7. Launch
-    needs: [plan, line]  # every component line meets here
-    runs-on: ubuntu-latest
-    steps:
-      - name: Launch (mock)
-        run: |
-          echo "mock: Torque environment for ${{ needs.plan.outputs.version }} at https://mock-${{ github.run_number }}.example.invalid"
-
-  gates:
-    name: 8. Gates
-    needs: [plan, launch]
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        gate: [unit tests, new CVEs, pass rate, open security issues]
-    steps:
-      - name: Gate (mock)
-        run: |
-          echo "mock: gate '${{ matrix.gate }}' passes (gates are mocked for now)"
-
-  finish:
-    name: 9. Finish
-    needs: [plan, gates]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Finish (mock)
-        env:
-          EVENT: ${{ github.event_name }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          if [ "$EVENT" = pull_request ]; then
-            echo "mock: the pull request is ready to merge; nothing is merged"
-          else
-            echo "mock: release $VERSION with its notes; nothing is released"
-          fi
-
-  end-environment:
-    name: 10. End environment
-    needs: [launch, gates]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: End the environment (mock)
-        run: |
-          echo "mock: environment ended"
-
-  summary:
-    name: 10. Flow summary
-    needs: [plan, line, launch, gates, finish, end-environment]
+  end:
+    name: End
+    needs: [plan, line]  # the only place the component lines meet
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -194,15 +148,12 @@ jobs:
           {
             echo "### Mock app flow: $APP"
             echo ""
-            echo "| Stage | Result |"
+            echo "| | Result |"
             echo "| --- | --- |"
-            echo "| 1. Plan | $(jq -r '.plan.result' <<< "$RESULTS") |"
-            echo "| 2-6. Component lines (unit tests, build, scan, version, report to Linear) | $(jq -r '.line.result' <<< "$RESULTS") |"
-            for job in launch gates finish end-environment; do
-              echo "| $job | $(jq -r --arg j "$job" '.[$j].result' <<< "$RESULTS") |"
-            done
+            echo "| Start (1. Plan) | $(jq -r '.plan.result' <<< "$RESULTS") |"
+            echo "| Component lines, each end to end (2. Unit tests .. 10. Summary) | $(jq -r '.line.result' <<< "$RESULTS") |"
             echo ""
-            echo "Only the scan and Report to Linear do work: mock scan reports, and the real Linear sync into a mock Linear. Nothing was built, deployed, merged or released."
+            echo "Only the CVE scan and Report to Linear do work: mock scan reports, and the real Linear sync into a mock Linear. Nothing was built, deployed, merged or released."
             echo ""
             echo '```'
             if ls mock-linear/*.json > /dev/null 2>&1; then
