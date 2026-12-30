@@ -20,8 +20,10 @@ The mock app flow (.github/workflows/mock-app-flow.yml) uses two more commands, 
 
   scripts/mock-flow.py scan --app A --component C --build N [--fixed "CVE-1 CVE-2"] --out DIR
       stage 4: a mock scan report for one component (the sample CVEs, minus the fixed ones)
-  scripts/mock-flow.py sync --reports DIR --state linear.json
+  scripts/mock-flow.py sync --reports DIR --state linear.json [--key-base N]
       stage 6: one real sync into the in-memory Linear, kept in linear.json between runs
+  scripts/mock-flow.py board --states DIR
+      the end of the flow: one board from every component line's mock Linear
 """
 import argparse
 import contextlib
@@ -86,9 +88,10 @@ BUILDS = [
 
 class FakeLinear:
     """Enough of Linear's GraphQL API for linear-sync.py, in memory. Records every state change."""
-    def __init__(self, projects: list[str]):
+    def __init__(self, projects: list[str], key_base: int = 0):
         self.issues: dict[str, dict] = {}
         self.projects = projects
+        self.key_base = key_base  # one mock Linear per component line: keys that never collide
         self.state_changes: list[str] = []
         self.log: list[str] = []
 
@@ -96,8 +99,8 @@ class FakeLinear:
         path.write_text(json.dumps({"projects": self.projects, "issues": self.issues}, indent=1))
 
     @classmethod
-    def load(cls, path: pathlib.Path, projects: list[str]) -> "FakeLinear":
-        linear = cls(projects)
+    def load(cls, path: pathlib.Path, projects: list[str], key_base: int = 0) -> "FakeLinear":
+        linear = cls(projects, key_base)
         if path.is_file():
             linear.issues = json.loads(path.read_text())["issues"]
         return linear
@@ -129,7 +132,7 @@ class FakeLinear:
             return {"issueLabelCreate": {"issueLabel": {"id": v["i"]["name"]}}}
         if "issueCreate" in query:
             i = v["i"]
-            key = f"KIS-{len(self.issues) + 1}"
+            key = f"KIS-{self.key_base + len(self.issues) + 1}"
             self.issues["u" + key] = {"id": "u" + key, "key": key, "title": i["title"], "description": i["description"],
                                       "state": "unstarted", "labels": list(i["labelIds"]), "parent": i.get("parentId"),
                                       "project": i["projectId"].removeprefix("P-"), "priority": i["priority"],
@@ -246,7 +249,7 @@ def sync(args) -> None:
     """Stage 6 of the mock app flow: one real sync into the in-memory Linear kept in --state."""
     mod = load_sync()
     state = pathlib.Path(args.state)
-    linear = FakeLinear.load(state, mod.PROJECTS)
+    linear = FakeLinear.load(state, mod.PROJECTS, args.key_base)
     mod.Linear, mod.load_settings = linear, lambda: {"key": "mock", "team": None}
     for repo in cve.APPS:
         cve._TREES[repo] = []
@@ -264,6 +267,15 @@ def sync(args) -> None:
         sys.exit(1)
 
 
+def merged_board(args) -> None:
+    """Every component line keeps its own mock Linear; at the end of the flow they show as one."""
+    linear = FakeLinear(load_sync().PROJECTS)
+    for path in sorted(pathlib.Path(args.states).rglob("*.json")):
+        linear.issues.update(json.loads(path.read_text())["issues"])
+    board(linear, "THIS RUN, ALL COMPONENT LINES")
+    view(linear, next(v["id"] for v in FIXTURE["vulnerabilities"] if v["package"] == TOMCAT and v["fixed"]))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--quiet", action="store_true", help="only the board the builds leave")
@@ -277,7 +289,12 @@ def main() -> None:
     y = cmd.add_parser("sync", help="stage 6: one sync into the in-memory Linear")
     y.add_argument("--reports", required=True)
     y.add_argument("--state", required=True, help="JSON file holding the in-memory Linear between runs")
+    y.add_argument("--key-base", type=int, default=0, help="first issue key minus one (KIS-<base+1>)")
+    b = cmd.add_parser("board", help="the end of the flow: one board from every component line's mock Linear")
+    b.add_argument("--states", required=True, help="folder of the lines' JSON files")
     args = ap.parse_args()
+    if args.cmd == "board":
+        return merged_board(args)
     if args.cmd:
         return scan(args) if args.cmd == "scan" else sync(args)
     linear = run(args.quiet)

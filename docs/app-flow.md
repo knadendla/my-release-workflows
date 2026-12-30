@@ -227,13 +227,23 @@ Jobs show in the app as `Flow / <stage> / <job>`, so the required status check f
 
 ## Mock app flow
 
-`.github/workflows/mock-app-flow.yml` is a mock of this flow: the same stages in the same order, one
-job per component, but nothing is built, scanned, deployed, merged or released, and nothing is written
-to Linear. Two stages do something: **4. CVE scan** writes a mock scan report per component (the sample
-CVEs from `tests/fixtures/report-cart.json`, minus any given in `fixed_cves`), and **6. Report to
-Linear** runs the real `linear-sync.py` into an in-memory Linear (`scripts/mock-flow.py sync`), kept in
-the Actions cache between runs, so each run updates what the last one created. The board is in the
-run's summary. Gates are mocked as passing.
+`.github/workflows/mock-app-flow.yml` is a mock of this flow in which every component is its own
+independent line, end to end. All lines start after **1. Plan** and meet again at **7. Launch**:
+
+```
+1. Plan ─┬─ ui:       2. Unit tests → 3. Build → 4. CVE scan → 5. Version → 6. Report to Linear ─┬─ 7. Launch → 8. Gates → 9. Finish → 10. End, summary
+         ├─ cart:     2 → 3 → 4 → 5 → 6 ─────────────────────────────────────────────────────────┤
+         └─ …                                                                                     ┘
+```
+
+A line is `mock-component-line.yml`, called once per component; each step waits only for the step
+before it in the same line, so one component never waits for another. Nothing is built, deployed,
+merged or released, and nothing is written to Linear: **4. CVE scan** writes a mock scan report (the
+sample CVEs from `tests/fixtures/report-cart.json`, minus any given in `fixed_cves`), and **6. Report
+to Linear** runs the real `linear-sync.py` into that component's own in-memory Linear
+(`scripts/mock-flow.py sync`), kept in the Actions cache between runs, so each run updates what the
+last one created. The flow summary shows all the lines' Linear issues as one board. Gates are mocked
+as passing.
 
 An app calls it from its own `mock-end-to-end-app-flow.yaml` (run from the Actions tab); it also runs
 here from the Actions tab for any app. To see the whole record: run it once (everything is new), again
