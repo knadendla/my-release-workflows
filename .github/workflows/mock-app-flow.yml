@@ -10,7 +10,8 @@ name: Mock app flow
 #                        (scripts/mock-flow.py sync), kept in the Actions cache between runs, so the
 #                        next run updates what this one created; its board is in the job summary
 #
-# Apps call it from their own mock-end-to-end-app-flow.yaml; it also runs from the Actions tab here.
+# Apps call it from their own mock-end-to-end-app-flow.yaml; it also runs from the Actions tab here,
+# and on pull requests that change it (for the retail app).
 # Needs no secrets. Gates are mocked as passing for now.
 
 on:
@@ -44,8 +45,17 @@ on:
         type: boolean
         default: false
 
+  pull_request:  # proves the mock flow on changes to it, for the retail app
+    paths:
+      - .github/workflows/mock-app-flow.yml
+      - scripts/mock-flow.py
+      - scripts/linear-sync.py
+
 permissions:
   contents: read
+
+env:
+  APP: ${{ inputs.app || 'retail-store-sample-app' }}
 
 defaults:
   run:
@@ -73,7 +83,6 @@ jobs:
       - name: Plan (every component, as rebuild_all)
         id: plan
         env:
-          APP: ${{ inputs.app }}
           RUN: ${{ github.run_number }}
         run: |
           # the app's own components when this runs in the app repo, else the app's images listed here
@@ -114,7 +123,7 @@ jobs:
     steps:
       - name: Build and store (mock)
         run: |
-          echo "mock: built ${{ matrix.component }} and pushed ghcr.io/knadendla/${{ inputs.app }}/${{ matrix.component }}:mock-${{ github.run_number }}"
+          echo "mock: built ${{ matrix.component }} and pushed ghcr.io/knadendla/${{ env.APP }}/${{ matrix.component }}:mock-${{ github.run_number }}"
 
   scan-images:
     name: 4. CVE scan
@@ -133,7 +142,6 @@ jobs:
           persist-credentials: false
       - name: Scan (mock report)
         env:
-          APP: ${{ inputs.app }}
           COMPONENT: ${{ matrix.component }}
           FIXED: ${{ inputs.fixed_cves }}
           RUN: ${{ github.run_number }}
@@ -161,7 +169,7 @@ jobs:
     needs: [plan, scan-images, tag]
     runs-on: ubuntu-latest
     env:
-      STATE: ${{ github.workspace }}/mock-linear/${{ inputs.app }}.json
+      STATE: ${{ github.workspace }}/mock-linear/${{ inputs.app || 'retail-store-sample-app' }}.json
     steps:
       - name: Check out the flow scripts (same commit as this workflow)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,8 +189,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: mock-linear
-          key: mock-linear-${{ inputs.app }}-${{ github.run_id }}
-          restore-keys: mock-linear-${{ inputs.app }}-
+          key: mock-linear-${{ env.APP }}-${{ github.run_id }}
+          restore-keys: mock-linear-${{ env.APP }}-
       - name: Sync to the mock Linear (the real sync, in memory)
         run: |
           set -o pipefail
@@ -202,7 +210,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: mock-linear
-          key: mock-linear-${{ inputs.app }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: mock-linear-${{ env.APP }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   launch:
     name: 7. Launch
@@ -262,7 +270,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           {
-            echo "### Mock app flow: ${{ inputs.app }}"
+            echo "### Mock app flow: ${{ env.APP }}"
             echo ""
             echo "| Stage | Result |"
             echo "| --- | --- |"
