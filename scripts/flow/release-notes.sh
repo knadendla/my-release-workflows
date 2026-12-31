@@ -7,7 +7,8 @@
 #   VERSION            the run's version
 #   SHA                the commit released
 #   SCAN_RESULT        result of the CVE scan stage
-#   TORQUE_SPACE       empty while Torque is not connected (tests were simulated)
+#   TORQUE_SPACE       empty while Torque is not connected
+#   KIND_DEPLOY_SCRIPT set when, without Torque, the tests ran in a kind cluster in each gate
 #   UNIT_TESTS_SCRIPT  the app's unit test script
 #   RUN_URL            link to the pipeline run
 #
@@ -18,6 +19,8 @@ set -euo pipefail
 
 if [ -n "${TORQUE_SPACE:-}" ]; then
   tests="passed in the Torque environment"
+elif [ -n "${KIND_DEPLOY_SCRIPT:-}" ]; then
+  tests="passed in a kind cluster inside each test job"
 else
   tests="simulated: Torque is not connected yet"
 fi

@@ -3,7 +3,9 @@ name: "Flow module: 8. Gate"
 # Stage 8 of the end-to-end flow (called by app-flow.yml once per gate and environment variant):
 # runs one gate from the app's gates file (see scripts/flow/gates.py for the kinds) and uploads its
 # result as artifact gate-<variant>-<slug>. A failed block or hold gate fails the job; a warn gate
-# only reports. Until Torque is connected, gates that need the environment record a simulated result.
+# only reports. Until Torque is connected, gates that need the environment start a kind cluster in
+# this job and deploy the app with the app's kind deploy script; without one they record a
+# simulated result.
 
 on:
   workflow_call:
@@ -38,6 +40,10 @@ on:
         type: string
         default: ""
       env_tests_ref:
+        type: string
+        default: ""
+      kind_deploy_script:
+        description: The app's script that deploys it into this job's kind cluster (Torque not connected)
         type: string
         default: ""
     secrets:
@@ -80,7 +86,46 @@ jobs:
           {
             echo "APP_URL=$(jq -r .url env-launch/launch.json)"
             echo "SIMULATED=$(jq -r .simulated env-launch/launch.json)"
+            echo "LAUNCHER=$(jq -r '.launcher // "torque"' env-launch/launch.json)"
           } >> "$GITHUB_ENV"
+      - name: Log in to GHCR for the images to deploy
+        if: >-
+          ${{ env.LAUNCHER == 'kind' && inputs.kind_deploy_script != ''
+          && (inputs.kind == 'verification-suite' || inputs.kind == 'command') }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Start a kind cluster
+        if: >-
+          ${{ env.LAUNCHER == 'kind' && inputs.kind_deploy_script != ''
+          && (inputs.kind == 'verification-suite' || inputs.kind == 'command') }}
+        uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
+        with:
+          cluster_name: kind
+      - name: Deploy the app to kind
+        if: >-
+          ${{ env.LAUNCHER == 'kind' && inputs.kind_deploy_script != ''
+          && (inputs.kind == 'verification-suite' || inputs.kind == 'command') }}
+        env:
+          KIND_DEPLOY_SCRIPT: ${{ inputs.kind_deploy_script }}
+          VARIANT: ${{ inputs.variant }}
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+          TAGS: ${{ inputs.tags }}
+        run: |
+          url=$(bash "$KIND_DEPLOY_SCRIPT" | tail -n 1)
+          if [ -z "$url" ]; then
+            echo "::error::$KIND_DEPLOY_SCRIPT did not print the store's URL"
+            exit 1
+          fi
+          echo "APP_URL=$url" >> "$GITHUB_ENV"
+          # the app's own e2e tests run in a container: put it on the cluster's network
+          echo "DOCKER_NETWORK=kind" >> "$GITHUB_ENV"
+          echo "### $VARIANT environment (kind, this job only): $url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the cluster state
+        if: ${{ failure() && env.LAUNCHER == 'kind' }}
+        run: kubectl get pods -A -o wide && kubectl get events -A --sort-by=.lastTimestamp | tail -40 || true
       - name: Check out the verification suite
         if: ${{ inputs.kind == 'verification-suite' && env.SIMULATED != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

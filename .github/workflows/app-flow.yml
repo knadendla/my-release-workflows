@@ -12,7 +12,7 @@ name: App end-to-end flow
 #   4. CVE scan             flow-scan.yml              per component, with the new-CVE gate
 #   5. Version the images   flow-version.yml
 #   6. Report to Linear     report-cves-to-linear.yml  per component, and the GitHub alerts
-#   7. Launch               flow-launch.yml            per environment variant (Torque)
+#   7. Launch               flow-launch.yml            per environment variant (Torque, or kind in each gate)
 #   8. Gates                flow-gate.yml              one per gate in the app's .github/flow/gates.yml
 #   9. Finish               flow-release.yml           baseline branch: :baseline images + GitHub Release
 #                           flow-merge.yml             pull request: ready to merge -> approval -> merge
@@ -107,6 +107,14 @@ on:
         description: Minutes to wait for the Torque environment to come up
         type: number
         default: 40
+      kind_deploy_script:
+        description: >-
+          Used while Torque is not connected (torque_space empty): a script in the app repo that
+          deploys the app into the kind cluster each test gate starts. It gets VARIANT,
+          IMAGE_REPOSITORY and TAGS and prints the store's URL as its last line. Empty: tests are
+          simulated.
+        type: string
+        default: ""
       extra_tests_command:
         description: App's own e2e tests on full-scope runs; gets APP_URL, VARIANT, IMAGE_REPOSITORY, TAGS
         type: string
@@ -370,6 +378,7 @@ jobs:
       torque_hostname: ${{ inputs.torque_hostname }}
       torque_repository: ${{ inputs.torque_repository }}
       torque_timeout: ${{ inputs.torque_timeout }}
+      kind_deploy_script: ${{ inputs.kind_deploy_script }}
       duration: ${{ inputs.duration }}
     secrets:
       TORQUE_TOKEN: ${{ secrets.TORQUE_TOKEN }}
@@ -401,6 +410,7 @@ jobs:
       tags: ${{ needs.plan.outputs.tags }}
       env_tests_repository: ${{ inputs.env_tests_repository }}
       env_tests_ref: ${{ inputs.env_tests_ref }}
+      kind_deploy_script: ${{ inputs.torque_space == '' && inputs.kind_deploy_script || '' }}
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
 
@@ -424,6 +434,7 @@ jobs:
       scan_result: ${{ needs.scan-images.result }}
       unit_tests_script: ${{ inputs.unit_tests_script }}
       torque_space: ${{ inputs.torque_space }}
+      kind_deploy_script: ${{ inputs.kind_deploy_script }}
 
   merge:
     name: "9. Finish: merge"
@@ -486,5 +497,6 @@ jobs:
       cve_on_fail: ${{ needs.plan.outputs.cve_on_fail }}
       decision: ${{ needs.merge.outputs.decision }}
       torque_space: ${{ inputs.torque_space }}
+      kind_deploy_script: ${{ inputs.kind_deploy_script }}
       auto_merge: ${{ inputs.auto_merge }}
       baseline_branch: ${{ inputs.baseline_branch }}

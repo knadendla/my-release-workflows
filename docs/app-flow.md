@@ -97,8 +97,16 @@ Every environment deploys the latest version of each component: the ones the bra
 this run's version, every other one at `:baseline`, which is the newest release that lists it.
 `scripts/flow/deploy-versions.sh` prints that list in the run summary and the PR comment.
 
-Until Torque is connected (`TORQUE_SPACE` unset), Launch only prints what it would start and Test
-records a simulated pass; everything else runs for real.
+Until Torque is connected (`TORQUE_SPACE` unset) there are two ways to run:
+
+- **kind** (the app passes `kind_deploy_script`): every gate that tests the environment starts a kind
+  cluster in its own job, runs the app's deploy script (given `VARIANT`, `IMAGE_REPOSITORY` and
+  `TAGS`; it prints the store's URL as its last line), then tests that URL. The tests are real, but
+  the environment lives only as long as the job, so nobody can open it by hand.
+- **placeholder** (no deploy script): Launch only prints what it would start and the tests record a
+  simulated result, which holds a pull request for approval.
+
+Everything else runs for real either way.
 
 ## Merging a pull request
 
@@ -197,7 +205,7 @@ Both read Linear with the app's `LINEAR_API_KEY` secret.
 App-specific inputs of `app-flow.yml`: `app`, `env_prefix`, `blueprint`, `image_template`,
 `tag_style`, `shared_paths`, `shared_tag_from`, `shared_tag_input`, `build_context`,
 `build_context_overrides`, `build_script`, `dotnet_components`, `torque_timeout`,
-`extra_tests_command` (see the descriptions in the workflow).
+`kind_deploy_script`, `extra_tests_command` (see the descriptions in the workflow).
 
 ## Settings in each app repo
 

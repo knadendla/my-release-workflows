@@ -22,6 +22,9 @@ on:
       torque_space:
         type: string
         default: ""
+      kind_deploy_script:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -66,6 +69,7 @@ jobs:
         env:
           SCAN_RESULT: ${{ inputs.scan_result }}
           TORQUE_SPACE: ${{ inputs.torque_space }}
+          KIND_DEPLOY_SCRIPT: ${{ inputs.kind_deploy_script }}
           UNIT_TESTS_SCRIPT: ${{ inputs.unit_tests_script }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
