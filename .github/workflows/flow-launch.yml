@@ -2,7 +2,9 @@ name: "Flow module: 7. Launch"
 
 # Stage 7 of the end-to-end flow (called by app-flow.yml once per environment variant): deploys the
 # blueprint with Torque and hands the URL to the gates as artifact env-launch-<variant>. Until
-# Torque is connected (torque_space empty) it only prints what it would launch.
+# Torque is connected (torque_space empty) it hands over to kind when the app has a kind deploy
+# script (each gate that tests the environment then starts its own kind cluster, see flow-gate.yml),
+# and otherwise only prints what it would launch.
 
 on:
   workflow_call:
@@ -62,6 +64,9 @@ on:
       torque_timeout:
         type: number
         default: 40
+      kind_deploy_script:
+        type: string
+        default: ""
       duration:
         type: string
         default: "120"
@@ -115,8 +120,18 @@ jobs:
           mkdir -p env-launch
           .flow-tools/scripts/flow/deploy-versions.sh "$COMPONENTS_FILE" "$VARIANT" | tee env-launch/versions.md
           { echo "### Versions deployed to the $VARIANT environment"; cat env-launch/versions.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Hand the environment to kind (Torque not connected)
+        if: ${{ inputs.torque_space == '' && inputs.kind_deploy_script != '' }}
+        env:
+          KIND_DEPLOY_SCRIPT: ${{ inputs.kind_deploy_script }}
+        run: |
+          echo "Torque is not connected: each test gate deploys the $VARIANT images to its own kind cluster"
+          echo "  with $KIND_DEPLOY_SCRIPT"
+          jq -n --arg v "$VARIANT" '{variant: $v, url: "", environment_id: "", simulated: false,
+            launcher: "kind"}' > env-launch/launch.json
+          echo "**$VARIANT**: deployed to a kind cluster inside each test gate (Torque not connected)" >> "$GITHUB_STEP_SUMMARY"
       - name: Launch environment (placeholder until Torque is connected)
-        if: ${{ inputs.torque_space == '' }}
+        if: ${{ inputs.torque_space == '' && inputs.kind_deploy_script == '' }}
         env:
           BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
@@ -158,7 +173,7 @@ jobs:
             exit 1
           fi
           jq -n --arg v "$VARIANT" --arg u "$APP_URL" --arg id "$ENV_ID" \
-            '{variant: $v, url: $u, environment_id: $id, simulated: false}' > env-launch/launch.json
+            '{variant: $v, url: $u, environment_id: $id, simulated: false, launcher: "torque"}' > env-launch/launch.json
           echo "### $VARIANT environment: $APP_URL" >> "$GITHUB_STEP_SUMMARY"
           echo "Environment ID: \`$ENV_ID\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Hand the environment to the gates

@@ -17,6 +17,7 @@ icon() { case "$1" in success) echo "✅ passed";; failure) echo "❌ failed";; 
 result() { jq -r --arg j "$1" '.[$j].result // "skipped"' <<< "$NEEDS"; }
 row() { echo "| $1 | $(icon "$(result "$2")") | $3 |"; }
 mode="placeholder (Torque not connected)"
+[ -n "${KIND_DEPLOY_SCRIPT:-}" ] && mode="kind cluster inside each test job (Torque not connected)"
 [ -n "$TORQUE_SPACE" ] && mode="Torque space \`$TORQUE_SPACE\`"
 branch="${BASELINE_BRANCH:-the baseline branch}"
 

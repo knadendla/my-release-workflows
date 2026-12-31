@@ -28,6 +28,9 @@ on:
       torque_space:
         type: string
         default: ""
+      kind_deploy_script:
+        type: string
+        default: ""
       auto_merge:
         type: boolean
         default: true
@@ -71,6 +74,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           CHANGED: ${{ inputs.changed }}
           TORQUE_SPACE: ${{ inputs.torque_space }}
+          KIND_DEPLOY_SCRIPT: ${{ inputs.kind_deploy_script }}
           GATES: ${{ inputs.gates }}
           CVE_ON_FAIL: ${{ inputs.cve_on_fail }}
           DECISION: ${{ inputs.decision }}
