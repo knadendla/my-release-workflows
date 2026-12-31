@@ -9,14 +9,14 @@ name: App end-to-end flow
 #   1. Plan                 flow-plan.yml              which components changed; the version; the gates
 #   2. Unit tests           flow-unit-tests.yml        per changed component
 #   3. Build and store      flow-build.yml             per changed component
-#   4. CVE scan             flow-scan.yml              per component, with the new-CVE gate
+#   4. CVE scan             flow-scan.yml              per component; records new CVEs for the gate
 #   5. Version the images   flow-version.yml
 #   6. Report to Linear     report-cves-to-linear.yml  per component, and the GitHub alerts
 #   7. Launch               flow-launch.yml            per environment variant (Torque, or kind in each gate)
 #   8. Gates                flow-gate.yml              one per gate in the app's .github/flow/gates.yml
 #   9. Finish               flow-release.yml           baseline branch: :baseline images + GitHub Release
 #                           flow-merge.yml             pull request: ready to merge -> approval -> merge
-#  10. End environment      flow-end-environment.yml   when environments are not kept
+#  10. End environment      flow-end-environment.yml   after Finish, unless environments are kept
 #      Flow summary         flow-summary.yml
 #
 # To reorder independent stages change the needs: below, keeping the artifacts each stage reads
@@ -280,7 +280,6 @@ jobs:
       version: ${{ needs.plan.outputs.version }}
       cve_severity: ${{ needs.plan.outputs.cve_severity }}
       cve_mode: ${{ needs.plan.outputs.cve_mode }}
-      cve_on_fail: ${{ needs.plan.outputs.cve_on_fail }}
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
 
@@ -461,12 +460,14 @@ jobs:
 
   end-environment:
     name: 10. End environment (${{ matrix.variant }})
-    needs: [plan, launch, gates]
-    # Environments stay up for their duration so the URL can be tested by hand; Torque ends them.
-    # Set KEEP_ENVIRONMENTS=false, or untick keep_environment on a manual run, to end them after the gates.
+    needs: [plan, launch, gates, release, merge]
+    # After Finish (release, or merge / approval on a pull request), so a held pull request's
+    # environment stays up while a reviewer tries it. Set KEEP_ENVIRONMENTS=true, or tick
+    # keep_environment on a manual run, to leave it for its duration (Torque then ends it). Kind
+    # environments end with their gate jobs, so there is nothing to end.
     if: >-
       ${{ always() && needs.launch.result == 'success' && inputs.torque_space != ''
-      && (inputs.keep_environments == 'false' || (github.event_name == 'workflow_dispatch' && !inputs.keep_environment)) }}
+      && inputs.keep_environments != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.keep_environment) }}
     strategy:
       fail-fast: false
       matrix:

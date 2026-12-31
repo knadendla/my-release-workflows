@@ -32,8 +32,9 @@ on:
         type: string
         default: new
       cve_on_fail:
+        description: Not used any more (the New CVEs gate in stage 8 applies on_fail); kept so callers stay valid
         type: string
-        default: block
+        default: ""
       trivy_image:
         type: string
         default: aquasec/trivy:0.77.0
@@ -51,7 +52,7 @@ defaults:
 
 jobs:
   scan:
-    name: scan and gate
+    name: scan
     runs-on: ubuntu-latest
     env:
       NAME: ${{ inputs.component }}
@@ -81,22 +82,34 @@ jobs:
           docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" image \
             --quiet --scanners vuln --format json --timeout 15m "$REF" > "cve-results/$NAME.json"
           .flow-tools/scripts/flow/cve-counts.sh "$NAME" "$REF" "cve-results/$NAME.json" >> "$GITHUB_STEP_SUMMARY"
-      - name: "Gate: new CVEs (against Linear)"
-        # mode new: only fixable CVEs that the component's open Linear issue does not list yet fail
-        # it; what Linear already tracks is known work. on_fail warn only reports.
+      - name: "Check for new CVEs (decided by the New CVEs gate in stage 8)"
+        # mode new: fixable CVEs that the component's open Linear issue does not list yet. Checked
+        # here, before stage 6 writes this scan to Linear, and only recorded: the scan never fails
+        # the build; the New CVEs gate reads the result with the other gates.
         if: ${{ inputs.cve_severity != '' }}
         env:
           APP: ${{ inputs.app }}
           SEVERITIES: ${{ inputs.cve_severity }}
           MODE: ${{ inputs.cve_mode }}
-          ON_FAIL: ${{ inputs.cve_on_fail }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
         run: |
-          if ! .flow-tools/scripts/flow/cve-gate.sh "$APP" "$NAME" "cve-results/$NAME.json" "$SEVERITIES" "$MODE" \
-            | tee -a "$GITHUB_STEP_SUMMARY"; then
-            [ "$ON_FAIL" = warn ] && echo "::warning::$NAME: new CVEs (gate set to warn)" && exit 0
-            exit 1
-          fi
+          mkdir -p cve-check
+          code=0
+          .flow-tools/scripts/flow/cve-gate.sh "$APP" "$NAME" "cve-results/$NAME.json" "$SEVERITIES" "$MODE" \
+            > cve-check/report.md || code=$?
+          cat cve-check/report.md >> "$GITHUB_STEP_SUMMARY"
+          new=$(grep -c '^- `' cve-check/report.md || true)
+          jq -n --arg c "$NAME" --argjson code "$code" --argjson new "$new" \
+            '{component: $c, ok: ($code == 0), new: $new,
+              error: (if $code > 1 then "could not read Linear" else null end)}' > cve-check/result.json
+          [ "$code" = 0 ] || echo "::notice::$NAME: new CVEs recorded for the New CVEs gate"
+      - name: Upload the new-CVE check
+        if: ${{ inputs.cve_severity != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cve-check-${{ inputs.component }}
+          path: cve-check
+          retention-days: 14
       - name: Name the report after the version this image will get
         if: ${{ always() }}
         env:

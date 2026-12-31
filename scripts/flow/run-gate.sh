@@ -10,6 +10,7 @@
 #   COMPONENTS, SUITE_DIR   verification-suite: components to test, checkout of env-tests
 #   BASE_SHA, HEAD_SHA, GH_TOKEN               new-dependency-vulns
 #   LINEAR_API_KEY, PR_TEXT                    linear
+#   CVE_CHECKS                                 new-cves: dir with cve-check-<component>/result.json
 #   IMAGE_REPOSITORY, TAGS                     command
 #
 # Writes <out dir>/gate.json: {name, kind, on_fail, variant, url, ok, simulated, detail, ...}, prints
@@ -96,6 +97,24 @@ case "$kind" in
         jq -r '.[] | "- \(.severity) \(.id) in `\(.package)@\(.version)` (\(.manifest)): \(.summary)"' <<< "$added" >&2
       else
         detail="no added dependency has a known $levels vulnerability"
+      fi
+    fi ;;
+
+  new-cves)
+    shopt -s nullglob
+    checks=("${CVE_CHECKS:-cve-check}"/*/result.json)
+    if [ ${#checks[@]} -eq 0 ]; then
+      detail="no images were built and scanned in this run"
+    else
+      all=$(jq -s '.' "${checks[@]}")
+      extra=$(jq '{components: .}' <<< "$all")
+      if jq -e 'any(.error)' <<< "$all" > /dev/null; then
+        ok=false detail="could not read Linear for $(jq -r '[.[] | select(.error) | .component] | join(", ")' <<< "$all")"
+      elif jq -e 'all(.ok)' <<< "$all" > /dev/null; then
+        detail="no new $(field severity) CVEs in $(jq -r 'map(.component) | join(", ")' <<< "$all")"
+      else
+        ok=false
+        detail="new $(field severity) CVEs: $(jq -r '[.[] | select(.ok | not) | "\(.component) (\(.new))"] | join(", ")' <<< "$all"); see the CVE scan jobs"
       fi
     fi ;;
 
