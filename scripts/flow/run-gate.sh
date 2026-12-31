@@ -39,11 +39,16 @@ case "$kind" in
         npm ci --no-audit --no-fund > /dev/null
         [ "$types" != api ] && npx playwright install --with-deps chromium > /dev/null
         RESULTS_DIR="$out" CI=true ./run.sh --repo "$APP" --url "$APP_URL" --components "$COMPONENTS" --types "$types"
-      ) || echo "::warning::Some $name tests failed; scoring the pass rate"
+      ) 2>&1 | tee "$out/suite.log" >&2 || echo "::warning::Some $name tests failed; scoring the pass rate"
       "$here/pass-rate.sh" "$out/results.json" "$min" "$VARIANT" "$APP_URL" "$out/score.json" > /dev/null || true
       extra=$(cat "$out/score.json")
       ok=$(jq -r .ok <<< "$extra")
       detail=$(jq -r '"\(.rate)% passed (\(.passed + .flaky)/\(.ran), \(.failed) failed), needs \(.min)%"' <<< "$extra")
+      # The suite has no $types tests for these components (e.g. only _smoke, which is API-only, when
+      # no component changed): nothing to score, so it passes. A suite that crashed still scores 0.
+      if [ "$(jq -r .ran <<< "$extra")" = 0 ] && grep -q "No tests found" "$out/suite.log"; then
+        ok=true detail="no $types tests for the components under test (${COMPONENTS:-none changed}); nothing to run"
+      fi
     fi ;;
 
   command)
