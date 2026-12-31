@@ -65,7 +65,7 @@ class GitHubAlertsTest(unittest.TestCase):
         self.assertEqual(set(stories), {"DEP-RETAIL-CHECKOUT", "DEP-RETAIL-ROOT"})
         s = stories["DEP-RETAIL-CHECKOUT"]
         self.assertEqual((s["severity"], s["component"]), ("HIGH", "checkout"))
-        self.assertIn("| HIGH | `tar` | 8.0.2 | 2 |", s["markdown"])
+        self.assertIn("| HIGH | `tar` | 8.0.2 | CVE-1, CVE-2 | [#1](", s["markdown"])  # advisories, then alert links
         self.assertIn("except aws-sdk", s["markdown"])
         self.assertNotIn("service-root", sync.labels(stories["DEP-RETAIL-ROOT"]))
         self.assertIn("dependabot", sync.labels(s))
@@ -107,7 +107,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(sync.content_hash("t", ["a"], d), sync.content_hash("t", ["a"], reformatted))
         self.assertNotEqual(sync.content_hash("t", ["a"], d), sync.content_hash("t", ["a"], d.replace("7.0.9", "7.1.0")))
 
-    def test_marked_fixed_only_when_rescanned_clean_and_never_closed(self):
+    def test_closed_as_fixed_only_when_rescanned_clean(self):
         open_issue = {self.sid: issue("KIS-2", ["cve-scan"])}
         self.assertEqual(self.kinds([], {self.sid}, open_issue), [("fixed", self.sid)])
         self.assertEqual(self.kinds([], set(), open_issue), [])  # image failed to scan: leave it
@@ -115,14 +115,18 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.kinds([], {self.sid}, marked), [])  # recorded once
         done = {self.sid: issue("KIS-2", ["cve-scan"], done=True)}  # closed by your automation first
         self.assertEqual(self.kinds([], {self.sid}, done), [("fixed", self.sid)])
-        self.assertNotIn("close", [k for k, _ in self.kinds([], {self.sid}, open_issue)])
 
-    def test_state_is_never_changed_only_recorded(self):
+    def test_closed_issue_whose_findings_remain_is_reopened(self):
         h = sync.wanted_hash(self.s)
-        done = issue("KIS-2", ["cve-scan"], done=True, hash=h)  # still found, but Done: left Done
-        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: done}), [])
-        back = dict(issue("KIS-2", ["cve-scan", "fixed-in-scan"], done=True, hash=h), fixed=True)
-        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: back}), [("back", self.sid)])
+        done = issue("KIS-2", ["cve-scan"], done=True, hash=h)  # closed by hand, still found: reopened
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: done}), [("reopen", self.sid)])
+        closed = dict(issue("KIS-2", ["cve-scan", "fixed-in-scan"], done=True, hash=h), fixed=True)
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: closed}), [("reopen", self.sid)])  # back
+        still_open = dict(issue("KIS-2", ["cve-scan", "fixed-in-scan"], hash=h), fixed=True)
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: still_open}), [("back", self.sid)])
+        canceled = dict(issue("KIS-2", ["cve-scan"], done=True, hash=h), canceled=True)  # won't fix
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: canceled}), [])
+        self.assertEqual(self.kinds([self.s], {self.sid}, {self.sid: issue("KIS-2", ["cve-scan"], hash=h)}), [])
         self.assertIn("in the branch name or the PR title", self.s["markdown"])
 
     def test_one_subtask_per_cve_titled_by_the_cve_alone(self):
@@ -194,7 +198,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(sync.wanted_links([self.s], everything) - sync.existing_links(everything), set())
 
 class MockFlowTest(unittest.TestCase):
-    def test_four_mock_builds_only_create_and_record(self):
+    def test_four_mock_builds_create_record_close_and_reopen(self):
         spec = importlib.util.spec_from_file_location("mock_flow", ROOT / "scripts" / "mock-flow.py")
         mock = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mock)
@@ -204,11 +208,13 @@ class MockFlowTest(unittest.TestCase):
         finally:
             github_alerts.fetch = alerts_fetch
         issues = list(linear.issues.values())
-        self.assertEqual(linear.state_changes, [])
+        # fixed findings are closed, and a CVE that comes back reopens its closed sub-issue
+        self.assertEqual(linear.state_changes, ["KIS-5 closed", "KIS-11 closed", "KIS-20 closed", "KIS-11 reopened"])
         self.assertEqual((sum(not i["parent"] for i in issues), sum(bool(i["parent"]) for i in issues)), (7, 15))
         self.assertEqual(len({(i["parent"], i["title"].split(":")[0]) for i in issues}), len(issues))  # no duplicates
         cart_tomcat = next(i for i in issues if i["title"].startswith("CVE-2026-118028: ") and "module-cart" in i["labels"])
         self.assertEqual([c.split(" is ")[1].split(" in build")[0] for c in cart_tomcat["comments"]], ["new", "fixed", "back"])
+        self.assertEqual(cart_tomcat["state"], "unstarted")  # open again while its CVE is back
         self.assertIn("**Seen in:** 2 builds", cart_tomcat["description"])
 
 
