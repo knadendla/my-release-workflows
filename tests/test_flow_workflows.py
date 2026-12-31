@@ -192,14 +192,18 @@ class Scripts(unittest.TestCase):
     def test_ready_to_merge_decisions(self):
         gates = self.gates(("UI", "ui", "verification-suite", "hold"), ("Deps", "deps", "new-dependency-vulns", "block"),
                            ("CVEs", "cves", "new-cves", "block"))
+        # New CVEs is a stage-8 gate job like the others; a failed CVE scan job means the scanner broke
+        ok = {"ui": (True, "hold"), "deps": (True, "block"), "cves": (True, "block")}
         cases = [
-            ({"ui": (True, "hold"), "deps": (True, "block")}, {}, "pass", 0),
-            ({"ui": (False, "hold"), "deps": (True, "block")}, {}, "hold", 0),
-            ({"ui": (True, "hold")}, {}, "hold", 0),  # deps did not run
-            ({"ui": (True, "hold"), "deps": (False, "block")}, {}, "fail", 1),
-            ({"ui": (True, "hold"), "deps": (False, "warn")}, {}, "pass", 0),
-            ({"ui": (True, "hold"), "deps": (True, "block")}, {"SCAN": "failure"}, "fail", 1),
-            ({"ui": (True, "hold"), "deps": (True, "block")}, {"UNIT": "failure"}, "fail", 1),
+            (ok, {}, "pass", 0),
+            ({**ok, "ui": (False, "hold")}, {}, "hold", 0),
+            ({"ui": (True, "hold"), "cves": (True, "block")}, {}, "hold", 0),  # deps did not run
+            ({**ok, "deps": (False, "block")}, {}, "fail", 1),
+            ({**ok, "deps": (False, "warn")}, {}, "pass", 0),
+            ({**ok, "cves": (False, "block")}, {}, "fail", 1),  # new CVEs, enforced
+            ({**ok, "cves": (False, "warn")}, {}, "pass", 0),  # new CVEs, audit mode
+            (ok, {"SCAN": "failure"}, "fail", 1),
+            (ok, {"UNIT": "failure"}, "fail", 1),
         ]
         for written, env, decision, code in cases:
             with self.subTest(written=written, env=env), tempfile.TemporaryDirectory() as results:

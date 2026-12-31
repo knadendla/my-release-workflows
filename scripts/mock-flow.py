@@ -14,7 +14,8 @@ reports (from tests/fixtures/report-cart.json) and mock GitHub alerts, build aft
   build 4  2026-12-29  the tomcat CVE is back in cart, a new lodash alert
 
 Shows every task and sub-task the sync records, with project, labels, state and comments, then a
-view of one CVE across apps and modules. It checks that the sync never changed an issue's state.
+view of one CVE across apps and modules, and every state change the sync made (closing fixed
+issues, reopening ones whose findings came back).
 
 The mock app flow (.github/workflows/mock-app-flow.yml) uses two more commands, one per stage:
 
@@ -87,7 +88,7 @@ BUILDS = [
 
 
 class FakeLinear:
-    """Enough of Linear's GraphQL API for linear-sync.py, in memory. Records every state change."""
+    """Enough of Linear's GraphQL API for linear-sync.py, in memory. Applies and records every state change."""
     def __init__(self, projects: list[str], key_base: int = 0):
         self.issues: dict[str, dict] = {}
         self.projects = projects
@@ -141,7 +142,8 @@ class FakeLinear:
         if "issueUpdate" in query:
             i, f = self.issues[v["id"]], v["i"]
             if "stateId" in f:
-                self.state_changes.append(i["key"])
+                i["state"] = {"todo": "unstarted", "done": "completed"}[f["stateId"]]
+                self.state_changes.append(f"{i['key']} {'closed' if i['state'] == 'completed' else 'reopened'}")
             for k in ("title", "description", "priority"):
                 i[k] = f.get(k, i[k])
             i["labels"] = list(f.get("labelIds", i["labels"]))
@@ -262,9 +264,7 @@ def sync(args) -> None:
             print(f"  {i['key']}: {c.splitlines()[0][:110]}")
     linear.save(state)
     board(linear, "THIS RUN")
-    print(f"\nstate changes made by the sync: {linear.state_changes or 'none (it only creates and records)'}")
-    if linear.state_changes:
-        sys.exit(1)
+    print(f"\nstate changes made by the sync: {', '.join(linear.state_changes) or 'none'}")
 
 
 def merged_board(args) -> None:
@@ -300,9 +300,7 @@ def main() -> None:
     linear = run(args.quiet)
     board(linear)
     view(linear, next(v["id"] for v in FIXTURE["vulnerabilities"] if v["package"] == TOMCAT and v["fixed"]))
-    print(f"\nstate changes made by the sync: {linear.state_changes or 'none (it only creates and records)'}")
-    if linear.state_changes:
-        sys.exit(1)
+    print(f"\nstate changes made by the sync: {', '.join(linear.state_changes) or 'none'}")
 
 
 if __name__ == "__main__":

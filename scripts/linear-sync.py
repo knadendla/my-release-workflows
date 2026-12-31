@@ -15,23 +15,24 @@ app repo's Linear project, with the full story text (findings, packages to fix, 
 acceptance criteria, instructions), so Devin can work it straight from Linear. This sync:
 
   - creates the issue when a component gets fixable CVEs, and updates it when they change
-  - only creates and records: it never changes an issue's state (never closes, never reopens);
-    your own automation does that. When a rescanned image has no fixable CVEs left it says so in a
-    comment and adds the fixed-in-scan label; if they come back it says that and takes the label off
+  - closes it when a rescanned image has no fixable CVEs left (a comment and the fixed-in-scan
+    label say why), and reopens it when the scan still or again finds them, even if it was closed
+    by hand: an issue is open exactly while its findings exist. A canceled issue (deliberately not
+    fixed) is never reopened
   - relates it to the other issues on the same service (service-<component> label, same repo),
     and marks it blocked by the MOD issue when a fix needs a major Spring Boot or Node.js upgrade
   - gives it one sub-issue per CVE, titled "<CVE>: Upgrade <package> to <version> in <component>" and
     found again by its parent and its CVE (critical and high only when it has any; at most
-    MAX_SUBTASKS). When a rescan no longer finds its CVE it gets a comment and fixed-in-scan, like
-    its parent, and is never closed. It records the build that first found its CVE, the last one that still did and
+    MAX_SUBTASKS). When a rescan no longer finds its CVE it is closed with a comment and
+    fixed-in-scan, and reopened if the CVE comes back, like its parent. It records the build that first found its CVE, the last one that still did and
     how many builds did, updated quietly each build, and gets a comment only when its CVE is new,
     fixed or back. Sub-issues carry the cve-scan-subtask label, not cve-scan, so the gates still
     count one issue per component
 
 With --github-alerts it does the same for what GitHub finds in the app repos (backlog/github_alerts.py):
 Dependabot alerts (one DEP-* issue per manifest), code scanning alerts (one CODE-* issue per
-component) and secret scanning alerts (one SECRET-* issue each, never the secret). An issue is marked
-fixed-in-scan when GitHub shows none of its alerts open; a source the token cannot read is left as it is.
+component) and secret scanning alerts (one SECRET-* issue each, never the secret). An issue is closed
+with fixed-in-scan when GitHub shows none of its alerts open; a source the token cannot read is left as it is.
 
 Other issues (QA, FEAT, MOD, SRE, SEC) are written and tracked directly in Linear; this never
 touches them. CVE issues are found by the cve-scan label and their id, so reruns never duplicate.
@@ -262,15 +263,18 @@ def load_reports(folder: pathlib.Path) -> list[dict]:
 
 def plan(stories: list[dict], scanned: set[str], issues: dict[str, dict]) -> list[tuple]:
     """(kind, story, issue or None). issues: story id -> issue view. scanned: the story id of every
-    image in this scan, clean or not, so an issue is marked fixed only when its image was rescanned clean.
-    The sync never closes an issue: "fixed" comments and labels it, "back" undoes that."""
+    image in this scan, clean or not, so an issue is closed as fixed only when its image was rescanned clean.
+    "fixed" closes it (comment, fixed-in-scan); "reopen" reopens a closed one the scan still finds;
+    "back" takes fixed-in-scan off an open one whose findings return. Canceled issues stay canceled."""
     actions = []
     for s in stories:
         issue = issues.get(s["id"])
         if issue is None:
             actions.append(("create", s, None))
             continue
-        if issue.get("fixed"):  # marked fixed, and the scan finds it again; its state is left alone
+        if issue.get("done") and not issue.get("canceled"):  # closed, but its findings are still there
+            actions.append(("reopen", s, issue))
+        elif issue.get("fixed") and not issue.get("done"):  # marked fixed, and the scan finds it again
             actions.append(("back", s, issue))
         if issue["hash"] != wanted_hash(s):
             actions.append(("update", s, issue))
@@ -439,11 +443,21 @@ def main() -> None:
                 update(issue, {"title": title(s), "description": description(s),
                                "labelIds": [label_id(l) for l in labels(s) + keep],
                                "priority": PRIORITY.get(s["severity"], 0)})
+            elif kind == "reopen":  # closed (by the sync or by hand), and the scan still finds it
+                what = "is back" if issue.get("fixed") else "is still found"  # fixed by the sync, or closed by hand
+                if s.get("parent"):
+                    comment(issue, f"Security scan: {s['cve']} {what} in build {s['build']['text']}; reopened.")
+                else:
+                    comment(issue, f"Security scan: the findings {what.replace('is', 'are')} in demo-baseline-v1; reopened.")
+                fields = {"labelIds": [label_id(l) for l in labels(s)]}
+                if "unstarted" in first_state:
+                    fields["stateId"] = first_state["unstarted"]
+                update(issue, fields)
             elif kind == "back":  # marked fixed, still open, and the scan finds it again
                 comment(issue, f"Security scan: {s['cve']} is back in build {s['build']['text']}." if s.get("parent")
                         else "Security scan: the findings are back in demo-baseline-v1.")
                 update(issue, {"labelIds": [label_id(l) for l in labels(s)]})
-            elif kind == "fixed":  # never closed here: your own automation closes it
+            elif kind == "fixed":  # closed here, with fixed-in-scan; reopened if the findings return
                 if "/" in s["id"]:
                     b = builds.get(parent_of(s["id"]))
                     comment(issue, f"Security scan: {s['id'].split('/', 1)[1]} is fixed"
@@ -452,7 +466,10 @@ def main() -> None:
                     fixed = sorted(tracked_ids(issue["description"]) or set(ID.findall(issue["description"])))
                     comment(issue, "Security scan: none of these findings are left."
                             + (f"\n- **Fixed** ({len(fixed)}): {', '.join(fixed)}" if fixed else ""))
-                update(issue, {"labelIds": [label_id(l) for l in issue["labels"] + [FIXED]]})
+                fields = {"labelIds": [label_id(l) for l in issue["labels"] + [FIXED]]}
+                if not issue["done"] and "completed" in first_state:
+                    fields["stateId"] = first_state["completed"]
+                update(issue, fields)
 
     ids = {i["key"]: i["id"] for i in everything}
     new_links = sorted(wanted_links(stories, everything) - existing_links(everything))
