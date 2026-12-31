@@ -76,6 +76,13 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .flow-tools
           persist-credentials: false
+      - name: Get the new-CVE checks of the CVE scan jobs
+        if: ${{ inputs.kind == 'new-cves' }}
+        continue-on-error: true # no images built: no checks, and the gate says so
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cve-check-*
+          path: cve-check
       - name: Get the launched environment
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -157,6 +164,7 @@ jobs:
           PR_TEXT: ${{ github.event.pull_request.title }} ${{ github.head_ref }}
           IMAGE_REPOSITORY: ${{ inputs.image_repository }}
           TAGS: ${{ inputs.tags }}
+          CVE_CHECKS: ${{ github.workspace }}/cve-check
         run: .flow-tools/scripts/flow/run-gate.sh "$GITHUB_WORKSPACE/gate-result" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the gate result
         if: ${{ always() }}

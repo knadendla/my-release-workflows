@@ -30,7 +30,7 @@ echo "| --- | --- | --- |"
 row "1. Plan" plan "which components changed; the version; the gates"
 row "2. Unit tests" unit-tests "one line per changed component"
 row "3. Build and store" build "one line per changed component, pushed to GHCR"
-row "4. CVE scan" scan-images "one line per component, with the new-CVE gate"
+row "4. CVE scan" scan-images "one line per component; only scans and records new CVEs for the gate"
 row "5. Version the images" tag "${VERSION:-no new images}"
 row "6. Report to Linear" cve-to-linear "one line per component; a preview on pull requests"
 row "6. Report to Linear (GitHub alerts)" alerts-to-linear "Dependabot, CodeQL, secret scanning"
@@ -38,14 +38,13 @@ row "7. Launch" launch "$mode"
 row "8. Gates" gates "one line per gate, table below"
 row "9. Finish: release" release "$branch: images become \`:baseline\`, GitHub Release"
 row "9. Finish: merge" merge "pull request: ready to merge${DECISION:+ (decision: $DECISION)}, approval when held, merge"
-row "10. End environment" end-environment "when KEEP_ENVIRONMENTS=false"
+row "10. End environment" end-environment "after Finish, unless KEEP_ENVIRONMENTS=true"
 echo ""
 echo "### Gates"
 echo ""
 echo "| Gate | Kind | On fail | Result |"
 echo "| --- | --- | --- | --- |"
 echo "| Unit tests | always on | block | $(icon "$(result unit-tests)") |"
-if [ -n "$CVE_ON_FAIL" ]; then echo "| New CVEs | new-cves | $CVE_ON_FAIL | $(icon "$(result scan-images)") |"; fi
 while read -r g; do
   found=false
   for r in "$results"/gate-*-"$(jq -r .slug <<< "$g")"/gate.json; do
@@ -54,6 +53,6 @@ while read -r g; do
     jq -r '"| \(.name)\(if .variant != "branch" then " (\(.variant))" else "" end) | \(.kind) | \(.on_fail) | \(if .simulated then "⏸ simulated" elif .ok then "✅" else "❌" end) \(.detail) |"' "$r"
   done
   $found || jq -r '"| \(.name) | \(.kind) | \(.on_fail) | ➖ did not run |"' <<< "$g"
-done < <(jq -c '.[] | select(.kind != "new-cves")' <<< "${GATES:-[]}")
+done < <(jq -c '.[]' <<< "${GATES:-[]}")
 echo ""
 echo "Merging: $([ "$AUTO_MERGE" = true ] && echo "automatic when every gate passes" || echo "by hand (\`AUTO_MERGE=false\`)"). Gates are set in the app's \`.github/flow/gates.yml\`."

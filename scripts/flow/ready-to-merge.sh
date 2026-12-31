@@ -7,7 +7,7 @@
 #                  (the artifacts of the gate and launch stages)
 # Environment:
 #   UNIT, BUILD, SCAN, LAUNCH   results of those stages (success, failure, skipped, ...)
-#   GATES, CVE_ON_FAIL          Plan's gates (JSON) and the new-cves gate's on_fail
+#   GATES                       Plan's gates (JSON); New CVEs is one of them
 #   AUTO_MERGE                  true when the flow will merge it itself
 #   PR, REPO, SHA, LABEL, RUN_URL, DURATION, GH_TOKEN
 #
@@ -15,7 +15,7 @@
 #   pass - every gate passed: merged automatically
 #   hold - a hold gate failed, a gate was simulated (Torque not connected) or did not run: waits
 #          for a reviewer on the merge-approval environment, then merged
-#   fail - unit tests, build, or a block gate failed (new CVEs, ...): not merged, no approval can
+#   fail - unit tests, build, the CVE scanner, or a block gate failed (new CVEs, ...): not merged, no approval can
 #          override it; the script exits 1
 
 set -eo pipefail
@@ -26,7 +26,7 @@ blockers=() holds=() warnings=()
 [ "$UNIT" = "failure" ] && blockers+=("Unit tests failed")
 [ "$BUILD" = "failure" ] && blockers+=("Image build failed")
 if [ "$SCAN" = "failure" ]; then
-  blockers+=("New CVEs: images bring fixable CVEs that Linear does not track yet (see the CVE scan jobs)")
+  blockers+=("CVE scan: the scanner failed, so the images were not checked (see the CVE scan jobs)")
 fi
 # every gate that runs as a job, from its result file; a gate with no result did not run
 while read -r g; do
@@ -42,7 +42,7 @@ while read -r g; do
       block) blockers+=("$msg") ;; hold) holds+=("$msg") ;; *) warnings+=("$msg") ;;
     esac
   fi
-done < <(jq -c '.[] | select(.kind != "new-cves")' <<< "${GATES:-[]}")
+done < <(jq -c '.[]' <<< "${GATES:-[]}")
 app_url=$(jq -r '.url // empty' "$results/launch/launch.json" 2> /dev/null || true)
 case "$app_url" in http*) ;; *) app_url="" ;; esac
 
@@ -71,7 +71,7 @@ icon() { case "$1" in success) echo "✅ passed";; failure) echo "❌ failed";; 
   echo "| Gate | On fail | Result |"
   echo "| --- | --- | --- |"
   echo "| Unit tests | block | $(icon "$UNIT") |"
-  if [ -n "$CVE_ON_FAIL" ]; then echo "| New CVEs | $CVE_ON_FAIL | $(icon "$SCAN") |"; fi
+  echo "| CVE scan | block | $(icon "$SCAN") |"
   while read -r g; do
     r=$results/gate-branch-$(jq -r .slug <<< "$g")/gate.json
     if [ -f "$r" ]; then
@@ -79,7 +79,7 @@ icon() { case "$1" in success) echo "✅ passed";; failure) echo "❌ failed";; 
     else
       jq -r '"| \(.name) | \(.on_fail) | ➖ did not run |"' <<< "$g"
     fi
-  done < <(jq -c '.[] | select(.kind != "new-cves")' <<< "${GATES:-[]}")
+  done < <(jq -c '.[]' <<< "${GATES:-[]}")
   echo ""
   if [ -f "$results/launch/versions.md" ]; then
     echo "**Versions deployed**"

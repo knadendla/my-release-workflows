@@ -9,8 +9,9 @@ A gate is a check that can stop a change. Each one has a name, a kind, and on_fa
   warn  - only reported
 
 Kinds:
-  new-cves              runs inside each CVE scan job: a fixable CVE at `severity` that the
-                        component's Linear issue does not list yet (mode new), or any (mode any)
+  new-cves              a fixable CVE at `severity` that the component's Linear issue does not
+                        list yet (mode new), or any (mode any); each CVE scan job checks and
+                        records it, and this gate decides with the others in stage 8
   new-dependency-vulns  dependencies this change adds with known vulnerabilities at `severity`
                         (GitHub dependency review of the change against its base)
   verification-suite    the shared verification suite (`types`: ui, api or both) against the
@@ -28,7 +29,7 @@ CVE_FAIL_MODE, LINEAR_MAX_OPEN, EXTRA_TESTS_COMMAND in the environment), so noth
 app until it adds one.
 
 Outputs: gates (every enabled gate, JSON), gate_matrix (the gates that run as their own job, one
-per gate and environment variant), cve_severity, cve_mode, cve_on_fail.
+per gate and environment variant), cve_severity and cve_mode (for the CVE scan jobs).
 """
 import json
 import os
@@ -137,8 +138,6 @@ def main() -> None:
     variants = json.loads(env.get("VARIANTS") or '["branch"]')
     matrix = []
     for g in gates:
-        if g["kind"] == "new-cves":
-            continue  # runs inside the CVE scan jobs
         for v in variants if KINDS[g["kind"]][1] else ["branch"]:
             matrix.append({"name": g["name"] if v == "branch" else f"{g['name']} ({v})", "slug": g["slug"],
                            "variant": v, "kind": g["kind"], "gate": json.dumps(g)})
@@ -148,7 +147,7 @@ def main() -> None:
         "gate_matrix": json.dumps(matrix),
         "cve_severity": cve["severity"] if cve else "",
         "cve_mode": cve["mode"] if cve else "",
-        "cve_on_fail": cve["on_fail"] if cve else "",
+        "cve_on_fail": "",  # kept so older callers stay valid: the New CVEs gate is a stage-8 job now
     }
     target = env.get("GITHUB_OUTPUT")
     if target:

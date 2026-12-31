@@ -53,7 +53,7 @@ flowchart LR
   subgraph s3[3. Build and store]
     b1[ui] ~~~ b2[cart] ~~~ b3[...]
   end
-  subgraph s4[4. CVE scan + new-CVE gate]
+  subgraph s4[4. CVE scan]
     c1[ui] ~~~ c2[cart] ~~~ c3[...]
   end
   v[5. Version the images]
@@ -62,7 +62,7 @@ flowchart LR
   end
   la[7. Launch]
   subgraph s8[8. Gates]
-    g1[UI tests] ~~~ g2[API tests] ~~~ g3[New vulnerable dependencies] ~~~ g4[Open security issues]
+    g0[New CVEs] ~~~ g1[UI tests] ~~~ g2[API tests] ~~~ g3[New vulnerable dependencies] ~~~ g4[Open security issues]
   end
   subgraph s9[9. Finish]
     r[release<br/>baseline branch]
@@ -81,17 +81,17 @@ flowchart LR
 | 1. Plan             | 1. Plan                                                | which components changed (all with `rebuild_all`); the version; reads the gates file   | ✅              | ✅           |
 | 2. Unit tests       | 2. Unit tests (`<component>`)                          | the app's `.github/scripts/unit-tests.sh`; a failure stops the flow                    | ✅              | ✅           |
 | 3. Build and store  | 3. Build and store (`<component>`)                     | image pushed to GHCR                                                                   | ✅              | ✅           |
-| 4. CVE scan         | 4. CVE scan (`<component>`)                            | Trivy report, named after the version, and the **new-CVE gate**                        | ✅              | ✅           |
+| 4. CVE scan         | 4. CVE scan (`<component>`)                            | Trivy report, named after the version; records new CVEs for the gate, never fails     | ✅              | ✅           |
 | 5. Version          | 5. Version the images                                  | `v<date>-<run>` on the baseline branch, `rc-b<run>-<sha>` on pull requests             | ✅              | ✅           |
 | 6. Report to Linear | 6. Report to Linear (`<component>`, GitHub alerts)     | each component's scan to its Linear issue, with the version                            | updates Linear  | preview only |
 | 7. Launch           | 7. Launch (`branch`)                                   | Torque environment, latest version of every component                                  | ✅              | ✅           |
 | 8. Gates            | 8. Gate: `<name>`                                      | one job per gate in `.github/flow/gates.yml` (see Gates)                               | ✅              | ✅           |
 | 9. Finish           | 9. Finish: release / ready to merge / approval / merge | **release**: images become `:baseline` + GitHub Release; **merge**: the decision below | release         | merge        |
-| 10.                 | 10. End environment, 10. Flow summary                  | ends environments when `KEEP_ENVIRONMENTS=false`; one table of every stage             | ✅              | ✅           |
+| 10.                 | 10. End environment, 10. Flow summary                  | ends environments after Finish unless `KEEP_ENVIRONMENTS=true`; one table of stages    | ✅              | ✅           |
 
 On a pull request Report to Linear only shows what would change: an unmerged change must not
-rewrite or close the baseline's issues. When the CVE gate breaks the build there is no version, and
-the findings go to Linear (or the preview) right away.
+rewrite or close the baseline's issues. The CVE scan only scans: every image gets its version and
+its Linear report, and the **New CVEs** gate decides with the other gates in stage 8.
 
 Every environment deploys the latest version of each component: the ones the branch changed at
 this run's version, every other one at `:baseline`, which is the newest release that lists it.
@@ -116,7 +116,7 @@ Everything else runs for real either way.
 | -------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | ✅ pass  | the environment tests met `MIN_PASS_RATE`                                        | **merged automatically**                                                                           |
 | ⏸ hold   | tests below the bar, simulated (Torque not connected), or no results             | **waits for approval** on the `merge-approval` environment; approved: merged; rejected: not merged |
-| ❌ fail  | unit tests, build or CVE gate failed, or the open-issues gate is over its limits | not merged; approval cannot override it                                                            |
+| ❌ fail  | unit tests, build or a block gate (e.g. New CVEs) failed                          | not merged; approval cannot override it                                                            |
 
 The pull request gets one comment, updated on every push, with the decision, the environment URL,
 the versions deployed, the test results and what blocks it; and the `ready-to-merge` label when it
@@ -137,7 +137,7 @@ request comment show every gate with its result. Unit tests always run first and
 ```yaml
 gates:
   - name: New CVEs
-    kind: new-cves # in each CVE scan job
+    kind: new-cves # checked in each CVE scan job, decided in stage 8
     severity: CRITICAL,HIGH
     mode: new # new = only CVEs Linear does not track yet; any = every fixable CVE
     on_fail: block
@@ -173,16 +173,19 @@ An app without a gates file gets gates from its older settings (`MIN_PASS_RATE`,
 
 The security gates in detail:
 
-**New-CVE gate** (`scripts/flow/cve-gate.sh`, in each CVE scan job), when the app sets
-`CVE_FAIL_SEVERITY`, e.g. `CRITICAL,HIGH`:
+**New-CVE gate** (`scripts/flow/cve-gate.sh`): each CVE scan job checks its image against Linear
+*before* stage 6 writes the scan there, and records the result; the **New CVEs** gate job in stage 8
+reads every component's result and applies `on_fail` (block, or warn), so the scan itself never
+stops the flow. Set by the gate's `severity` and `mode` (or `CVE_FAIL_SEVERITY`/`CVE_FAIL_MODE`):
 
 - `CVE_FAIL_MODE=new` (default): a fixable CVE at those severities breaks the build only when the
   component's open Linear issue (`CVE-<APP>-<COMPONENT>`) does not list it yet. What Linear
   already tracks is known work; a change cannot add new ones.
 - `CVE_FAIL_MODE=any`: every fixable CVE at those severities breaks the build.
 
-On a pull request the PR is blocked and the comment lists the new CVE ids. On the baseline branch
-the release stops and the findings go to Linear at once, so the next run knows them.
+With `on_fail: block`, a pull request is not merged and the baseline branch is not released; either
+way the findings are already in Linear (a preview on pull requests), so the next run knows them.
+`warn` only reports, which is useful for a first run against an empty Linear project.
 
 **Open-issues gate** (`scripts/flow/linear-gate.sh`, job _Gate: open security issues_, after Test), when the app sets
 `LINEAR_MAX_OPEN`, e.g. `critical=0,high=3` (or `total=10`): counts the app's open security issues
